@@ -18,6 +18,35 @@ class UserRequest extends FormRequest
     }
 
     /**
+     * تجهيز وتنظيف البيانات قبل الفاليديشن (Data Normalization & Sanitization).
+     */
+    protected function prepareForValidation(): void
+    {
+        if ($this->has('salary') && $this->input('salary') !== null && $this->input('salary') !== '') {
+            $salary = (string) $this->input('salary');
+
+            // 1. تحويل الأرقام العربية/الهندية (٠-٩) والفاصلة العشرية العربية (٫) إلى أرقام لاتينية
+            $arabicEastern = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩', '٫'];
+            $latinWestern  = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '.'];
+            $salary = str_replace($arabicEastern, $latinWestern, $salary);
+
+            // 2. إزالة فواصل الآلاف (العربية والإنجليزية) والمسافات ورموز العملات الشائعة
+            // نضمن عدم لمس العلامة العشرية '.' بأي شكل
+            $salary = preg_replace('/[,\s٬،]/u', '', $salary);
+            $salary = preg_replace('/(EGP|egp|L\.?E\.?|ج\.?م\.?|جنيه)/u', '', $salary);
+            $salary = trim($salary);
+
+            if ($salary === '') {
+                $this->merge(['salary' => null]);
+            } else {
+                $this->merge(['salary' => $salary]);
+            }
+        } elseif ($this->has('salary') && ($this->input('salary') === '' || $this->input('salary') === null)) {
+            $this->merge(['salary' => null]);
+        }
+    }
+
+    /**
      * قواعد التحقق الصارمة.
      */
     public function rules(): array
@@ -71,6 +100,15 @@ class UserRequest extends FormRequest
 
             'additional_department_ids' => 'nullable|array',
             'additional_department_ids.*' => 'exists:departments,id',
+
+            // فاليديشن عالمي واحترافي لقيمة الراتب
+            'salary' => [
+                'nullable',
+                'numeric',
+                'min:1000',
+                'max:1000000',
+                'regex:/^\d+(\.\d{1,2})?$/',
+            ],
         ];
     }
 
@@ -104,6 +142,12 @@ class UserRequest extends FormRequest
 
             'primary_department_id.exists' => 'القسم الأساسي المحدد غير موجود.',
             'additional_department_ids.*.exists' => 'أحد الأقسام الإضافية المحددة غير موجود في النظام.',
+
+            // رسائل فاليديشن الراتب
+            'salary.numeric' => 'قيمة الراتب يجب أن تكون قيمة رقمية صالحة.',
+            'salary.min' => 'الحد الأدنى لقيمة الراتب هو 1,000 ج.م.',
+            'salary.max' => 'الحد الأقصى المسموح به لقيمة الراتب هو 1,000,000 ج.م.',
+            'salary.regex' => 'صيغة الراتب غير صالحة. يرجى إدخال أرقام صحيحة مع خانتين عشريتين كحد أقصى (مثال: 6000 أو 6000.50).',
         ];
     }
 }

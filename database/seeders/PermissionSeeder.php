@@ -398,6 +398,72 @@ class PermissionSeeder extends Seeder
                 'description_ar' => 'الحذف النهائي الدائم للعناصر بدون إمكانية الاسترجاع',
                 'sort_order' => 103,
             ],
+
+            // --- 11. المالية والحسابات (Finance & Accounting) ---
+            [
+                'code' => 'finance.view',
+                'module' => 'finance',
+                'action' => 'view',
+                'name_ar' => 'عرض الحسابات والمعاملات المالية',
+                'description_ar' => 'استعراض الحسابات وسجل المقبوضات والمصروفات',
+                'sort_order' => 110,
+            ],
+            [
+                'code' => 'finance.create',
+                'module' => 'finance',
+                'action' => 'create',
+                'name_ar' => 'تسجيل معاملة مالية جديدة',
+                'description_ar' => 'إضافة سند قبض أو صرف أو معاملة مالية سريعة',
+                'sort_order' => 111,
+            ],
+            [
+                'code' => 'finance.edit',
+                'module' => 'finance',
+                'action' => 'edit',
+                'name_ar' => 'تعديل المعاملات المالية',
+                'description_ar' => 'تعديل تفاصيل أو تواريخ أو بنود المعاملات المالية',
+                'sort_order' => 112,
+            ],
+            [
+                'code' => 'finance.void',
+                'module' => 'finance',
+                'action' => 'delete',
+                'name_ar' => 'إلغاء وإبطال معاملة مالية (Void)',
+                'description_ar' => 'إبطال المعاملة المالية وعكس أثرها المالي على الخزينة',
+                'sort_order' => 113,
+            ],
+            [
+                'code' => 'finance.salaries',
+                'module' => 'finance',
+                'action' => 'manage',
+                'name_ar' => 'إدارة وصرف رواتب الموظفين',
+                'description_ar' => 'الاطلاع على كشوف رواتب الموظفين وصرفها',
+                'sort_order' => 114,
+            ],
+            [
+                'code' => 'finance.categories',
+                'module' => 'finance',
+                'action' => 'manage',
+                'name_ar' => 'إدارة أقسام وتصنيفات الحسابات',
+                'description_ar' => 'إنشاء وتعديل وتصنيف بنود الإيرادات والمصروفات',
+                'sort_order' => 115,
+            ],
+            [
+                'code' => 'finance.accounts',
+                'module' => 'finance',
+                'action' => 'manage',
+                'name_ar' => 'إدارة الخزائن والحسابات البنكية',
+                'description_ar' => 'إضافة وتعديل حسابات البنوك، فودافون كاش، والخزائن',
+                'sort_order' => 116,
+            ],
+            [
+                'code' => 'finance.reports',
+                'module' => 'finance',
+                'action' => 'view',
+                'name_ar' => 'استعراض التقارير المالية والأرباح',
+                'description_ar' => 'الاطلاع على تقارير الأرباح والخسائر وكشوفات العملاء المالية',
+                'sort_order' => 117,
+            ],
         ];
 
         foreach ($permissions as $perm) {

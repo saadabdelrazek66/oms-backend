@@ -1,0 +1,403 @@
+<?php
+
+namespace App\Modules\Finance\Services;
+
+use App\Models\User;
+use App\Modules\Finance\Enums\TransactionStatus;
+use App\Modules\Finance\Enums\TransactionType;
+use App\Modules\Finance\Models\FinancialCategory;
+use App\Modules\Finance\Models\FinancialTransaction;
+use Illuminate\Support\Collection;
+
+class SalaryProcessingService
+{
+    /**
+     * فحص هل تم صرف راتب شهر محدد لموظف معين مسبقاً (لمنع التكرار والازدواجية المالية نهائياً)
+     */
+    public function checkSalaryStatus(int $userId, string $salaryMonth, ?int $ignoreTransactionId = null): array
+    {
+        $existing = FinancialTransaction::where('entity_type', User::class)
+            ->where('entity_id', $userId)
+            ->where('salary_month', $salaryMonth)
+            ->where('type', TransactionType::EXPENSE)
+            ->where('status', '!=', TransactionStatus::VOIDED)
+            ->when($ignoreTransactionId, fn($q) => $q->where('id', '!=', $ignoreTransactionId))
+            ->first();
+
+        if ($existing) {
+            $user = User::find($userId);
+            return [
+                'is_paid' => true,
+                'transaction_id' => $existing->id,
+                'transaction_number' => $existing->transaction_number,
+                'amount' => (string) $existing->amount,
+                'transaction_date' => $existing->transaction_date,
+                'payment_method' => $existing->payment_method->labelAr(),
+                'account_name' => $existing->account?->name,
+                'user_name' => $user?->name ?? $existing->beneficiary_name,
+                'existing_transaction' => [
+                    'id' => $existing->id,
+                    'transaction_number' => $existing->transaction_number,
+                    'amount' => (string) $existing->amount,
+                    'transaction_date' => $existing->transaction_date,
+                    'payment_method' => $existing->payment_method->labelAr(),
+                    'account_name' => $existing->account?->name,
+                ],
+            ];
+        }
+
+        return [
+            'is_paid' => false,
+            'existing_transaction' => null,
+        ];
+    }
+
+    /**
+     * إعداد كشف المرتبات الشهري الشامل (Monthly Payroll Sheet) لشهر محدد
+     */
+    public function getMonthlyPayrollSheet(string $salaryMonth): array
+    {
+        // 1. استخراج التصنيف الخاص بالرواتب
+        $salaryCategory = FinancialCategory::where('slug', 'salaries')->first();
+        $salaryCategoryId = $salaryCategory ? $salaryCategory->id : null;
+
+        // 2. جميع الموظفين النشطين في النظام
+        $users = User::orderBy('name', 'asc')->get();
+
+        // 3. كل المعاملات المصروفة لهذا الشهر في بند الرواتب
+        $paidTransactionsQuery = FinancialTransaction::with(['account', 'creator'])
+            ->where('type', TransactionType::EXPENSE)
+            ->where('status', TransactionStatus::COMPLETED)
+            ->where('salary_month', $salaryMonth);
+
+        if ($salaryCategoryId) {
+            $paidTransactionsQuery->where('category_id', $salaryCategoryId);
+        }
+
+        $paidTransactions = $paidTransactionsQuery->get();
+        $paidByUser = $paidTransactions->where('entity_type', User::class)->keyBy('entity_id');
+
+        $payrollItems = [];
+        $totalPaid = '0.00';
+        $paidCount = 0;
+        $unpaidCount = 0;
+        $managersCount = 0;
+        $employeesCount = 0;
+        $paidManagersCount = 0;
+        $paidEmployeesCount = 0;
+        $unpaidManagersCount = 0;
+        $unpaidEmployeesCount = 0;
+
+        // 4. معالجة موظفي النظام
+        foreach ($users as $u) {
+            $isManager = $u->isManager();
+            if ($isManager) {
+                $managersCount++;
+            } else {
+                $employeesCount++;
+            }
+
+            $trx = $paidByUser->get($u->id);
+
+            if ($trx) {
+                $totalPaid = bcadd($totalPaid, (string) $trx->amount, 2);
+                $paidCount++;
+                if ($isManager) {
+                    $paidManagersCount++;
+                } else {
+                    $paidEmployeesCount++;
+                }
+
+                $payrollItems[] = [
+                    'user_id' => $u->id,
+                    'user_name' => $u->name,
+                    'name' => $u->name,
+                    'email' => $u->email,
+                    'job_title' => $u->job_title,
+                    'role' => $isManager ? 'manager' : 'employee',
+                    'role_label' => $isManager ? 'مدير' : 'موظف',
+                    'base_salary' => $u->salary ? (string) $u->salary : null,
+                    'is_system_user' => true,
+                    'status' => 'paid',
+                    'is_paid' => true,
+                    'transaction_id' => $trx->id,
+                    'transaction_number' => $trx->transaction_number,
+                    'amount_paid' => (string) $trx->amount,
+                    'payment_date' => $trx->transaction_date,
+                    'payment_method' => $trx->payment_method->labelAr(),
+                    'account_name' => $trx->account ? $trx->account->name : null,
+                    'payment_details' => [
+                        'transaction_id' => $trx->id,
+                        'transaction_number' => $trx->transaction_number,
+                        'amount' => (string) $trx->amount,
+                        'transaction_date' => $trx->transaction_date,
+                        'account_name' => $trx->account ? $trx->account->name : null,
+                        'payment_method' => $trx->payment_method->labelAr(),
+                    ],
+                ];
+            } else {
+                $unpaidCount++;
+                if ($isManager) {
+                    $unpaidManagersCount++;
+                } else {
+                    $unpaidEmployeesCount++;
+                }
+
+                $payrollItems[] = [
+                    'user_id' => $u->id,
+                    'user_name' => $u->name,
+                    'name' => $u->name,
+                    'email' => $u->email,
+                    'job_title' => $u->job_title,
+                    'role' => $isManager ? 'manager' : 'employee',
+                    'role_label' => $isManager ? 'مدير' : 'موظف',
+                    'base_salary' => $u->salary ? (string) $u->salary : null,
+                    'is_system_user' => true,
+                    'status' => 'unpaid',
+                    'is_paid' => false,
+                    'transaction_id' => null,
+                    'transaction_number' => null,
+                    'amount_paid' => null,
+                    'payment_date' => null,
+                    'payment_method' => null,
+                    'account_name' => null,
+                    'payment_details' => null,
+                ];
+            }
+        }
+
+        // 5. إضافة المستفيدين الخارجيين الذين صُرف لهم راتب في نفس الشهر
+        $externalTrx = $paidTransactions->whereNull('entity_type');
+        foreach ($externalTrx as $ext) {
+            $totalPaid = bcadd($totalPaid, (string) $ext->amount, 2);
+            $paidCount++;
+
+            $payrollItems[] = [
+                'user_id' => null,
+                'user_name' => $ext->beneficiary_name,
+                'name' => $ext->beneficiary_name,
+                'email' => null,
+                'job_title' => 'متعاون / جهة خارجية',
+                'role' => 'external',
+                'role_label' => 'مستفيد خارجي',
+                'is_system_user' => false,
+                'status' => 'paid',
+                'is_paid' => true,
+                'transaction_id' => $ext->id,
+                'transaction_number' => $ext->transaction_number,
+                'amount_paid' => (string) $ext->amount,
+                'payment_date' => $ext->transaction_date,
+                'payment_method' => $ext->payment_method->labelAr(),
+                'account_name' => $ext->account ? $ext->account->name : null,
+                'payment_details' => [
+                    'transaction_id' => $ext->id,
+                    'transaction_number' => $ext->transaction_number,
+                    'amount' => (string) $ext->amount,
+                    'transaction_date' => $ext->transaction_date,
+                    'account_name' => $ext->account ? $ext->account->name : null,
+                    'payment_method' => $ext->payment_method->labelAr(),
+                ],
+            ];
+        }
+
+        return [
+            'salary_month' => $salaryMonth,
+            'summary' => [
+                'total_paid' => $totalPaid,
+                'total_paid_amount' => $totalPaid,
+                'total_employees_count' => count($users),
+                'managers_count' => $managersCount,
+                'employees_count' => $employeesCount,
+                'paid_count' => $paidCount,
+                'paid_managers_count' => $paidManagersCount,
+                'paid_employees_count' => $paidEmployeesCount,
+                'unpaid_count' => $unpaidCount,
+                'unpaid_managers_count' => $unpaidManagersCount,
+                'unpaid_employees_count' => $unpaidEmployeesCount,
+            ],
+            'payroll_items' => $payrollItems,
+            'employees' => $payrollItems,
+        ];
+    }
+
+    /**
+     * إعداد واستخراج بيانات سند / فاتورة صرف الراتب الرسمي برقم المعاملة
+     */
+    public function getPayslipByTransactionId(int $transactionId): array
+    {
+        $transaction = FinancialTransaction::with(['account', 'category', 'creator'])
+            ->findOrFail($transactionId);
+
+        $user = null;
+        if ($transaction->entity_type === User::class || $transaction->entity_type === 'App\Models\User') {
+            $user = User::find($transaction->entity_id);
+        }
+
+        return $this->formatPayslip($transaction, $user);
+    }
+
+    /**
+     * إعداد واستخراج بيانات سند / فاتورة صرف الراتب الرسمي برقم الموظف وشهر الاستحقاق
+     */
+    public function getPayslipByUserAndMonth(int $userId, string $month): array
+    {
+        $transaction = FinancialTransaction::with(['account', 'category', 'creator'])
+            ->where('entity_type', User::class)
+            ->where('entity_id', $userId)
+            ->where('salary_month', $month)
+            ->where('type', TransactionType::EXPENSE)
+            ->where('status', '!=', TransactionStatus::VOIDED)
+            ->firstOrFail();
+
+        $user = User::findOrFail($userId);
+
+        return $this->formatPayslip($transaction, $user);
+    }
+
+    /**
+     * تشكيل وتنسيق بيانات سند الصرف الرسمي والفاتورة المعتمدة
+     */
+    public function formatPayslip(FinancialTransaction $transaction, ?User $user = null): array
+    {
+        $monthStr = $transaction->salary_month ?: date('Y-m', strtotime($transaction->transaction_date));
+        $monthLabel = $this->formatMonthLabel($monthStr);
+
+        $amount = (string) $transaction->amount;
+        $currency = $transaction->currency ?: 'EGP';
+        $amountInWords = \App\Modules\Finance\Helpers\TafqeetHelper::inWords($amount, $currency);
+
+        $employeeName = $user ? $user->name : ($transaction->beneficiary_name ?: 'الموظف المستفيد');
+        $employeePhone = $user ? $user->phone : null;
+        $cleanPhone = $this->formatWhatsAppPhone($employeePhone);
+
+        $paymentMethodLabel = $transaction->payment_method ? $transaction->payment_method->labelAr() : 'تحويل مالي';
+        $accountName = $transaction->account ? $transaction->account->name : 'الخزينة المعتمدة';
+
+        // إعداد نص رسالة الواتساب الرسمية الاحترافية
+        $whatsAppMessage = $this->buildWhatsAppMessage([
+            'employee_name' => $employeeName,
+            'salary_month_label' => $monthLabel,
+            'transaction_number' => $transaction->transaction_number,
+            'amount' => number_format((float) $amount, 2),
+            'currency' => $currency === 'EGP' ? 'ج.م' : $currency,
+            'amount_in_words' => $amountInWords,
+            'payment_method' => $paymentMethodLabel,
+            'account_name' => $accountName,
+            'reference_number' => $transaction->reference_number,
+            'transaction_date' => date('Y-m-d', strtotime($transaction->transaction_date)),
+        ]);
+
+        $whatsAppUrl = $cleanPhone ? "https://wa.me/{$cleanPhone}?text=" . rawurlencode($whatsAppMessage) : null;
+
+        return [
+            'voucher_number' => $transaction->transaction_number,
+            'transaction_id' => $transaction->id,
+            'issue_date' => date('Y-m-d H:i'),
+            'transaction_date' => date('Y-m-d', strtotime($transaction->transaction_date)),
+            'status' => $transaction->status->value,
+            'status_label' => $transaction->status->labelAr(),
+            'is_valid' => $transaction->status !== TransactionStatus::VOIDED,
+            'company' => [
+                'name' => 'شركة أكتوميديا للحلول الرقمية والتسويق',
+                'name_en' => 'OctoMedia Digital Agency',
+                'tax_number' => '724-819-350',
+                'commercial_reg' => '194820',
+                'address' => 'مصر، الدقي، الجيزة',
+                'contact_email' => 'finance@octomedia.digital',
+                'phone' => '+20 101 189 1766',
+            ],
+            'employee' => [
+                'id' => $user?->id,
+                'name' => $employeeName,
+                'email' => $user?->email,
+                'phone' => $employeePhone,
+                'clean_phone' => $cleanPhone,
+                'job_title' => $user?->job_title ?: 'موظف بالمنظومة',
+                'role' => $user?->role ?: 'employee',
+                'role_label' => ($user && $user->isManager()) ? 'إدارة عليا' : 'فريق العمل',
+                'work_type' => $user?->work_type,
+                'base_salary' => $user?->salary ? (string) $user->salary : null,
+            ],
+            'financials' => [
+                'salary_month' => $monthStr,
+                'salary_month_label' => $monthLabel,
+                'amount' => $amount,
+                'amount_formatted' => number_format((float) $amount, 2),
+                'currency' => $currency,
+                'currency_symbol' => $currency === 'EGP' ? 'ج.م' : $currency,
+                'amount_in_words' => $amountInWords,
+                'payment_method' => $paymentMethodLabel,
+                'payment_method_code' => $transaction->payment_method?->value,
+                'account_name' => $accountName,
+                'account_currency' => $transaction->account?->currency ?? 'EGP',
+                'reference_number' => $transaction->reference_number,
+                'notes' => $transaction->description ?: $transaction->notes,
+            ],
+            'audit' => [
+                'created_by' => $transaction->creator ? $transaction->creator->name : 'النظام الآلي',
+                'created_at' => $transaction->created_at?->format('Y-m-d H:i'),
+                'security_hash' => strtoupper(substr(hash('sha256', "PAYSLIP-{$transaction->id}-{$transaction->transaction_number}-{$amount}"), 0, 16)),
+            ],
+            'whatsapp' => [
+                'phone' => $cleanPhone,
+                'message' => $whatsAppMessage,
+                'url' => $whatsAppUrl,
+            ],
+        ];
+    }
+
+    private function formatMonthLabel(string $month): string
+    {
+        $parts = explode('-', $month);
+        if (count($parts) !== 2) return $month;
+        $y = $parts[0];
+        $m = (int) $parts[1];
+        $arMonths = [
+            1 => 'يناير', 2 => 'فبراير', 3 => 'مارس', 4 => 'أبريل',
+            5 => 'مايو', 6 => 'يونيو', 7 => 'يوليو', 8 => 'أغسطس',
+            9 => 'سبتمبر', 10 => 'أكتوبر', 11 => 'نوفمبر', 12 => 'ديسمبر'
+        ];
+        $enMonths = [
+            1 => 'January', 2 => 'February', 3 => 'March', 4 => 'April',
+            5 => 'May', 6 => 'June', 7 => 'July', 8 => 'August',
+            9 => 'September', 10 => 'October', 11 => 'November', 12 => 'December'
+        ];
+        $arName = $arMonths[$m] ?? $month;
+        $enName = $enMonths[$m] ?? '';
+        return "{$arName} {$y}" . ($enName ? " ({$enName} {$y})" : '');
+    }
+
+    private function formatWhatsAppPhone(?string $phone): ?string
+    {
+        if (empty($phone)) return null;
+        $clean = preg_replace('/[^\d]/', '', $phone);
+        if (empty($clean)) return null;
+        if (str_starts_with($clean, '01') && strlen($clean) === 11) {
+            $clean = '2' . $clean;
+        }
+        return $clean;
+    }
+
+    private function buildWhatsAppMessage(array $data): string
+    {
+        $msg = "السلام عليكم ورحمة الله وبركاته، أستاذ {$data['employee_name']} 🌸\n\n";
+        $msg .= "نحيطكم علماً بأنه تم بنجاح صرف راتب شهر ({$data['salary_month_label']}) الخاص بكم في شركة أكتوميديا.\n\n";
+        $msg .= "📄 تفاصيل سند الصرف المعتمد:\n";
+        $msg .= "━━━━━━━━━━━━━━━━━━━━━\n";
+        $msg .= "• رقم السند: {$data['transaction_number']}\n";
+        $msg .= "• شهر الاستحقاق: {$data['salary_month_label']}\n";
+        $msg .= "• صافي المبلغ: {$data['amount']} {$data['currency']}\n";
+        $msg .= "• تفقيط المبلغ: {$data['amount_in_words']}\n";
+        $msg .= "• وسيلة الصرف: {$data['payment_method']} ({$data['account_name']})\n";
+        if (!empty($data['reference_number'])) {
+            $msg .= "• الرقم المرجعي للتحويل: {$data['reference_number']}\n";
+        }
+        $msg .= "• تاريخ الصرف: {$data['transaction_date']}\n";
+        $msg .= "• حالة السند: معتمد ومقيد بالدفاتر المالية الرسمية ✅\n";
+        $msg .= "━━━━━━━━━━━━━━━━━━━━━\n\n";
+        $msg .= "مع تمنياتنا لكم بدوام التوفيق والنجاح 🌟\n";
+        $msg .= "— الإدارة المالية | OctoMedia Digital Agency";
+
+        return $msg;
+    }
+}

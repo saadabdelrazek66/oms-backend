@@ -19,6 +19,13 @@ class UserController extends Controller
         return response()->json($users);
     }
 
+    public function show(User $user)
+    {
+        return response()->json([
+            'data' => $user->load('departments:id,name')
+        ]);
+    }
+
     // إضافة مستخدم جديد
     public function store(UserRequest $request)
     {

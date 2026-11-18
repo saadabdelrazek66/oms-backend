@@ -19,7 +19,7 @@ use Spatie\Activitylog\LogOptions;
 use Spatie\Activitylog\Traits\LogsActivity;
 use Illuminate\Database\Eloquent\SoftDeletes;
 
-#[Fillable(['name','job_title', 'email', 'password', 'role',
+#[Fillable(['name','job_title', 'email', 'password', 'role', 'salary',
         'has_custom_permissions', 'phone','work_type', 'work_start_time', 'work_end_time', 'daily_work_hours', 'work_start_day', 'work_end_day', 'working_days'])]
 #[Hidden(['password', 'remember_token'])]
 class User extends Authenticatable
@@ -43,6 +43,7 @@ class User extends Authenticatable
             'work_type' => WorkType::class,
             'daily_work_hours' => 'float',
             'working_days' => 'array',
+            'salary' => 'decimal:2',
         ];
     }
 
