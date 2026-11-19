@@ -19,6 +19,8 @@ class FinancialCategory extends Model
     protected $fillable = [
         'name',
         'type',
+        'cost_type',
+        'fixed_amount',
         'slug',
         'is_system',
         'parent_id',
@@ -30,6 +32,8 @@ class FinancialCategory extends Model
 
     protected $casts = [
         'type' => TransactionType::class,
+        'cost_type' => 'string',
+        'fixed_amount' => 'decimal:2',
         'is_system' => 'boolean',
         'is_active' => 'boolean',
     ];

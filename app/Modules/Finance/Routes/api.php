@@ -6,6 +6,8 @@ use App\Modules\Finance\Controllers\FinancialCategoryController;
 use App\Modules\Finance\Controllers\FinancialReportController;
 use App\Modules\Finance\Controllers\FinancialTransactionController;
 use App\Modules\Finance\Controllers\SalaryController;
+use App\Modules\Finance\Controllers\TaskCompensationController;
+use App\Modules\Finance\Controllers\CommissionController;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -74,6 +76,12 @@ Route::get('/clients/summary', [ClientLedgerController::class, 'summary'])
 Route::get('/clients/{clientId}/statement', [ClientLedgerController::class, 'statement'])
     ->middleware('permission:finance.view');
 
+Route::get('/clients/{clientId}/check-retainer', [ClientLedgerController::class, 'checkRetainer'])
+    ->middleware('permission:finance.view');
+
+Route::get('/clients/receipt/{transactionId}', [ClientLedgerController::class, 'receipt'])
+    ->middleware('permission:finance.view');
+
 // --- 5. الرواتب ومسير الأجور (Salaries & Payroll) ---
 Route::get('/salaries/payroll-sheet', [SalaryController::class, 'payrollSheet'])
     ->middleware('permission:finance.salaries');
@@ -93,3 +101,26 @@ Route::get('/reports/profit-and-loss', [FinancialReportController::class, 'profi
 
 Route::get('/reports/cash-flow', [FinancialReportController::class, 'cashFlow'])
     ->middleware('permission:finance.reports');
+
+// --- 7. مستحقات العمل بالتاسك (Per-Task Compensations) ---
+Route::get('/compensations/freelancers-sheet', [TaskCompensationController::class, 'sheet'])
+    ->middleware('permission:finance.salaries');
+
+Route::get('/compensations/freelancers/{userId}/unsettled-tasks', [TaskCompensationController::class, 'unsettledTasks'])
+    ->middleware('permission:finance.salaries');
+
+Route::post('/compensations/freelancers/{userId}/settle', [TaskCompensationController::class, 'settle'])
+    ->middleware('permission:finance.salaries');
+
+Route::get('/compensations/tasks/voucher/{transactionId}', [TaskCompensationController::class, 'voucher'])
+    ->middleware('permission:finance.salaries');
+
+// --- 8. مستحقات العمولات والأرباح (Sales Commissions) ---
+Route::get('/compensations/commissions-sheet', [CommissionController::class, 'sheet'])
+    ->middleware('permission:finance.salaries');
+
+Route::post('/compensations/commissions/{commissionId}/payout', [CommissionController::class, 'payout'])
+    ->middleware('permission:finance.salaries');
+
+Route::get('/compensations/commissions/voucher/{commissionId}', [CommissionController::class, 'voucher'])
+    ->middleware('permission:finance.salaries');

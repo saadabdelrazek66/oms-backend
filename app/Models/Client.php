@@ -14,6 +14,8 @@ class Client extends Model
     use LogsActivity, SoftDeletes;
     protected $fillable = [
         'name',
+        'sales_rep_id',
+        'custom_commission_rate',
         'phones',
         'emails',
         'bank_name',
@@ -28,6 +30,7 @@ class Client extends Model
 
 
     protected $casts = [
+        'custom_commission_rate' => 'decimal:2',
         'social_links' => 'array',
         'group_links' => 'array',
         'phones' => 'array',
@@ -97,5 +100,15 @@ class Client extends Model
     public function hasDriveLinkType($type)
     {
         return $this->driveLinks()->where('title', $type)->exists();
+    }
+
+    public function salesRep()
+    {
+        return $this->belongsTo(User::class, 'sales_rep_id');
+    }
+
+    public function commissions()
+    {
+        return $this->hasMany(\App\Modules\Finance\Models\FinancialCommission::class);
     }
 }

@@ -55,9 +55,10 @@ class StoreTransactionRequest extends FormRequest
             'revenue_nature' => ['nullable', 'string', Rule::enum(RevenueNature::class)],
             'project_id' => ['nullable', 'integer', 'exists:projects,id'],
 
-            // 7. حقول الرواتب
+            // 7. حقول الرواتب والعقود الشهرية
             'salary_month' => ['nullable', 'string', 'regex:/^\d{4}-(0[1-9]|1[0-2])$/'],
             'allow_duplicate_salary' => ['nullable', 'boolean'],
+            'allow_duplicate_retainer' => ['nullable', 'boolean'],
 
             // 8. التاريخ والمرفقات
             'transaction_date' => [
@@ -100,6 +101,18 @@ class StoreTransactionRequest extends FormRequest
                         );
                     }
                 }
+
+                // التحقق من المصروفات الثابتة محددة القيمة (مثل الإيجار)
+                if ($category && $category->type === TransactionType::EXPENSE && $category->cost_type === 'fixed' && (float) $category->fixed_amount > 0) {
+                    $inputAmount = (string) $this->input('amount');
+                    $expectedAmount = (string) $category->fixed_amount;
+                    if (bccomp($inputAmount, $expectedAmount, 2) !== 0) {
+                        $validator->errors()->add(
+                            'amount',
+                            "قيمة هذا البند ({$category->name}) محددة ومثبتة مسبقاً بمبلغ " . number_format((float) $category->fixed_amount, 2) . " ج.م، ولا يمكن تغييرها إلا من شاشة (أقسام وتصنيفات الحسابات)."
+                        );
+                    }
+                }
             }
 
             // منع تسجيل صرف الراتب مرتين لنفس الموظف لنفس الشهر نهائياً
@@ -130,6 +143,57 @@ class StoreTransactionRequest extends FormRequest
                         'يجب تحديد العميل المسجل في النظام أو كتابة اسم المصدر / الطرف الدافع.'
                     );
                 }
+
+                // فحص تكرار سداد العقد الشهري المستمر (Retainer) لنفس العميل في نفس الشهر
+                $revenueNature = $this->input('revenue_nature');
+                $isRetainer = ($revenueNature === RevenueNature::RETAINER->value || $revenueNature === 'recurring_retainer');
+                if (!$isRetainer && $categoryId) {
+                    $catObj = FinancialCategory::find($categoryId);
+                    if ($catObj && ($catObj->slug === 'client_monthly_retainers' || str_contains($catObj->name, 'عقود شهرية') || stripos($catObj->name, 'retainer') !== false)) {
+                        $isRetainer = true;
+                    }
+                }
+
+                if ($isRetainer && $clientId && !$this->boolean('allow_duplicate_retainer')) {
+                    $trxDate = $this->input('transaction_date', date('Y-m-d'));
+                    $month = date('Y-m', strtotime($trxDate));
+
+                    $existingRetainer = \App\Modules\Finance\Models\FinancialTransaction::where('type', TransactionType::INCOME)
+                        ->where('status', '!=', \App\Modules\Finance\Enums\TransactionStatus::VOIDED)
+                        ->where(function ($q) use ($clientId) {
+                            $q->where(function ($sub) use ($clientId) {
+                                $sub->where('entity_type', \App\Models\Client::class)
+                                    ->where('entity_id', $clientId);
+                            })->orWhere(function ($sub) use ($clientId) {
+                                $sub->where('entity_type', 'App\\Models\\Client')
+                                    ->where('entity_id', $clientId);
+                            });
+                        })
+                        ->where(function ($q) {
+                            $q->where('revenue_nature', RevenueNature::RETAINER)
+                              ->orWhereHas('category', function ($catQuery) {
+                                  $catQuery->where('slug', 'client_monthly_retainers')
+                                           ->orWhere('name', 'like', '%عقود شهرية%')
+                                           ->orWhere('name', 'like', '%Retainer%');
+                              });
+                        })
+                        ->where(function ($q) use ($month) {
+                            $q->where('salary_month', $month)
+                              ->orWhereRaw("DATE_FORMAT(transaction_date, '%Y-%m') = ?", [$month]);
+                        })
+                        ->first();
+
+                    if ($existingRetainer) {
+                        $client = \App\Models\Client::find($clientId);
+                        $clientName = $client ? $client->name : 'هذا العميل';
+                        $amountFormatted = number_format((float) $existingRetainer->amount, 2);
+
+                        $validator->errors()->add(
+                            'revenue_nature',
+                            "تم تسجيل سداد إيراد العقد الشهري المستمر لـ ({$clientName}) لشهر ({$month}) مسبقاً بموجب المعاملة رقم [{$existingRetainer->transaction_number}] بمبلغ {$amountFormatted} {$existingRetainer->currency} بتاريخ {$existingRetainer->transaction_date}. يلزم تأكيد رغبتك في إضافة دفعة ثانية لهذا الشهر للمتابعة."
+                        );
+                    }
+                }
             }
 
             // التحقق من كفاية رصيد الخزينة/المحفظة في حالة المصروف لمنع الرصيد السالب نهائياً
@@ -153,6 +217,7 @@ class StoreTransactionRequest extends FormRequest
     {
         return [
             'type.required' => 'نوع المعاملة المالي (إيراد أو مصروف) مطلوب.',
+            'type.enum' => 'نوع المعاملة المالي غير صالح.',
             'category_id.required' => 'قسم / تصنيف المعاملة مطلوب.',
             'category_id.exists' => 'التصنيف المالي المختار غير موجود في النظام.',
             'account_id.required' => 'الخزينة أو الحساب البنكي مطلوب لتحديد حركة الأموال.',
@@ -167,6 +232,13 @@ class StoreTransactionRequest extends FormRequest
             'transaction_date.after_or_equal' => 'تاريخ المعاملة غير واقعي ولا يمكن أن يسبق سنة 2020.',
             'transaction_date.before_or_equal' => 'تاريخ المعاملة لا يمكن أن يتجاوز سنة من تاريخ اليوم.',
             'salary_month.regex' => 'شهر الراتب يجب أن يكون بصيغة سنة-شهر صالحة (مثال: 2026-10).',
+            'revenue_nature.enum' => 'طبيعة الإيراد المحددة غير صالحة.',
+            'revenue_nature.Illuminate\Validation\Rules\Enum' => 'طبيعة الإيراد المحددة غير صالحة.',
+            'beneficiary_name.required' => 'اسم الجهة أو المستفيد مطلوب.',
+            'beneficiary_name.min' => 'اسم الجهة أو المستفيد يجب ألا يقل عن حرفين.',
+            'beneficiary_name.max' => 'اسم الجهة أو المستفيد يجب ألا يتجاوز 191 حرفاً.',
+            'client_id.exists' => 'العميل المختار غير موجود بالنظام.',
+            'user_id.exists' => 'الموظف المختار غير موجود بالنظام.',
             'attachment.mimes' => 'المرفق يجب أن يكون ملف PDF أو صورة بتنسيق (JPG, PNG, JPEG).',
             'attachment.max' => 'حجم ملف المرفق لا يجب أن يتجاوز 5 ميجابايت.',
         ];

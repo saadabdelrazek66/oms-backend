@@ -57,7 +57,7 @@ class FinancialTransaction extends Model
         'amount' => 'decimal:2',
         'exchange_rate' => 'decimal:4',
         'amount_in_base_currency' => 'decimal:2',
-        'transaction_date' => 'date',
+        'transaction_date' => 'date:Y-m-d',
         'voided_at' => 'datetime',
         'metadata' => 'array',
     ];

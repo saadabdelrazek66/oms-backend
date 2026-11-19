@@ -36,6 +36,9 @@ class UpdateQuickTaskRequest extends FormRequest
             
             // إضافة after:now لمنع اختيار وقت في الماضي عند التعديل
             'deadline'    => 'nullable|date|after:now',
+            'estimated_hours' => 'nullable|numeric|min:0.1|max:48',
+            'task_cost' => 'nullable|numeric|min:0',
+            'is_urgent' => 'nullable|boolean',
         ];
     }
 

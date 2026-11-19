@@ -12,7 +12,8 @@ class QuickTask extends Model
     protected $fillable = [
         'created_by', 'assigned_to', 'title', 'description',
         'voice_record_path', 'attachment_path', 'deadline', 'status',
-        'estimated_hours', 'is_urgent', 'is_displaced', 'original_deadline', 'displaced_reason'
+        'estimated_hours', 'is_urgent', 'is_displaced', 'original_deadline', 'displaced_reason',
+        'task_cost', 'settlement_status', 'settled_at', 'financial_transaction_id',
     ];
 
     protected $casts = [
@@ -21,6 +22,8 @@ class QuickTask extends Model
         'estimated_hours' => 'float',
         'is_urgent' => 'boolean',
         'is_displaced' => 'boolean',
+        'task_cost' => 'decimal:2',
+        'settled_at' => 'datetime',
     ];
 
     // علاقة صانع المهمة (المدير)
@@ -39,5 +42,10 @@ class QuickTask extends Model
     public function feedbackLogs()
     {
         return $this->hasMany(QuickTaskFeedbackLog::class)->latest();
+    }
+
+    public function settlementTransaction()
+    {
+        return $this->belongsTo(\App\Modules\Finance\Models\FinancialTransaction::class, 'financial_transaction_id');
     }
 }

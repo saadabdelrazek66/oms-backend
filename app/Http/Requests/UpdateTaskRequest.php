@@ -35,6 +35,7 @@ class UpdateTaskRequest extends FormRequest
             'estimated_hours' => 'nullable|numeric|min:0.5|max:24',
             'is_displaced' => 'nullable|boolean',
             'assigned_to' => 'sometimes|required|exists:users,id',
+            'task_cost' => 'nullable|numeric|min:0',
         ];
     }
 }

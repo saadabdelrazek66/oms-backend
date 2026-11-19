@@ -26,6 +26,7 @@ class StoreTaskRequest extends FormRequest
             'due_date' => 'nullable|date',
             'is_urgent' => 'nullable|boolean',
             'estimated_hours' => 'nullable|numeric|min:0.5|max:24',
+            'task_cost' => 'nullable|numeric|min:0',
         ];
 
         // نطلب حقل "المسؤول" إجبارياً من المدير فقط

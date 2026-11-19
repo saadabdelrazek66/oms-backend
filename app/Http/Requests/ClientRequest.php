@@ -13,6 +13,16 @@ class ClientRequest extends FormRequest
         return true;
     }
 
+    protected function prepareForValidation(): void
+    {
+        if ($this->has('sales_rep_id') && empty($this->sales_rep_id)) {
+            $this->merge(['sales_rep_id' => null]);
+        }
+        if ($this->has('custom_commission_rate') && $this->custom_commission_rate === '') {
+            $this->merge(['custom_commission_rate' => null]);
+        }
+    }
+
     public function rules(): array
     {
         return [
@@ -34,6 +44,10 @@ class ClientRequest extends FormRequest
             'bank_name' => 'nullable|string|max:150',
             'bank_branch' => 'nullable|string|max:150',
             'bank_account' => ['nullable', 'string', 'regex:/^[a-zA-Z0-9]+$/', 'min:10', 'max:34'],
+
+            // مسؤول المبيعات والعمولة
+            'sales_rep_id' => 'nullable|exists:users,id',
+            'custom_commission_rate' => 'nullable|numeric|min:0|max:1000000',
 
             // روابط الدرايف
             'drive_links' => 'nullable|array',

@@ -24,6 +24,10 @@ class Task extends Model
         'original_due_date',
         'displaced_reason',
         'estimated_hours',
+        'task_cost',
+        'settlement_status',
+        'settled_at',
+        'financial_transaction_id',
     ];
 
     protected $casts = [
@@ -32,6 +36,8 @@ class Task extends Model
         'is_urgent' => 'boolean',
         'is_displaced' => 'boolean',
         'estimated_hours' => 'decimal:2',
+        'task_cost' => 'decimal:2',
+        'settled_at' => 'datetime',
     ];
 
     protected function serializeDate(\DateTimeInterface $date)
@@ -67,5 +73,10 @@ class Task extends Model
     public function comments()
     {
         return $this->hasMany(TaskComment::class);
+    }
+
+    public function settlementTransaction()
+    {
+        return $this->belongsTo(\App\Modules\Finance\Models\FinancialTransaction::class, 'financial_transaction_id');
     }
 }

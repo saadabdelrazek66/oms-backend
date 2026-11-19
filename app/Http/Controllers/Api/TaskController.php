@@ -5,6 +5,8 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\Project;
 use App\Models\Task;
+use App\Models\User;
+use App\Enums\WorkType;
 use App\Http\Requests\StoreTaskRequest;
 use App\Http\Requests\UpdateTaskRequest;
 use Carbon\Carbon;
@@ -65,6 +67,17 @@ class TaskController extends Controller
 
         if ($user->role->value !== 'manager') {
             $validated['assigned_to'] = $user->id;
+        }
+
+        // استنتاج تكلفة المهمة تلقائياً لموظفي نظام التاسك إذا لم تحدد يدوياً
+        if (!empty($validated['assigned_to']) && empty($validated['task_cost'])) {
+            $assignedUser = User::find($validated['assigned_to']);
+            $isPerTask = $assignedUser && (($assignedUser->work_type instanceof WorkType)
+                ? $assignedUser->work_type === WorkType::PER_TASK
+                : $assignedUser->work_type === 'per_task');
+            if ($isPerTask && $assignedUser->default_task_rate) {
+                $validated['task_cost'] = $assignedUser->default_task_rate;
+            }
         }
 
         $task = Task::create($validated);
@@ -133,6 +146,18 @@ class TaskController extends Controller
         $wasUrgent = (bool) $task->getOriginal('is_urgent');
         $wasCompleted = $task->getOriginal('status') === 'completed';
         $oldAssignedTo = $task->getOriginal('assigned_to');
+
+        // استنتاج تكلفة المهمة تلقائياً لموظفي نظام التاسك عند تغيير المسؤول إن لم تكن محددة
+        $targetAssignee = $validated['assigned_to'] ?? $task->assigned_to;
+        if ($targetAssignee && empty($validated['task_cost']) && $task->task_cost === null) {
+            $assignedUser = User::find($targetAssignee);
+            $isPerTask = $assignedUser && (($assignedUser->work_type instanceof WorkType)
+                ? $assignedUser->work_type === WorkType::PER_TASK
+                : $assignedUser->work_type === 'per_task');
+            if ($isPerTask && $assignedUser->default_task_rate) {
+                $validated['task_cost'] = $assignedUser->default_task_rate;
+            }
+        }
 
         $task->update($validated);
 

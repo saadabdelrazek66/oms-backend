@@ -30,6 +30,20 @@ class QuickTaskService
             $attachmentPath = QuickTaskAttachmentSecurity::storeSafely($attachmentFile, 'attachment');
         }
 
+        $taskCost = (isset($data['task_cost']) && $data['task_cost'] !== '' && $data['task_cost'] !== null)
+            ? (float)$data['task_cost']
+            : null;
+
+        if ($taskCost === null && !empty($data['assigned_to'])) {
+            $assigneeUser = User::find($data['assigned_to']);
+            $isPerTask = $assigneeUser && (($assigneeUser->work_type instanceof \App\Enums\WorkType)
+                ? $assigneeUser->work_type === \App\Enums\WorkType::PER_TASK
+                : $assigneeUser->work_type === 'per_task');
+            if ($isPerTask && $assigneeUser->default_task_rate) {
+                $taskCost = (float)$assigneeUser->default_task_rate;
+            }
+        }
+
         $task = QuickTask::create([
             'created_by' => $creatorId,
             'assigned_to' => $data['assigned_to'],
@@ -40,7 +54,8 @@ class QuickTaskService
             'deadline' => $data['deadline'],
             'estimated_hours' => isset($data['estimated_hours']) ? (float)$data['estimated_hours'] : 1.00,
             'is_urgent' => !empty($data['is_urgent']),
-            'status' => 'pending'
+            'status' => 'pending',
+            'task_cost' => $taskCost,
         ]);
 
         // 🔔 إشعار داخلي: إسناد مهمة سريعة جديدة للموظف
@@ -249,6 +264,9 @@ class QuickTaskService
         }
         if (array_key_exists('is_urgent', $data)) {
             $updateFields['is_urgent'] = (bool)$data['is_urgent'];
+        }
+        if (array_key_exists('task_cost', $data)) {
+            $updateFields['task_cost'] = ($data['task_cost'] !== null && $data['task_cost'] !== '') ? (float)$data['task_cost'] : null;
         }
 
         $task->update($updateFields);

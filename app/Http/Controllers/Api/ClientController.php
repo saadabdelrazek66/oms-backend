@@ -19,7 +19,8 @@ class ClientController extends Controller
         $perPage = min(100, max(5, (int)$request->input('per_page', 15)));
         $clients = Client::with([
             'contacts:id,client_id,contact_name,contact_method,contact_details',
-            'driveLinks:id,client_id,title,url'
+            'driveLinks:id,client_id,title,url',
+            'salesRep:id,name,email,work_type,commission_type,commission_rate'
         ])
         ->orderBy('id', 'desc')
         ->paginate($perPage);

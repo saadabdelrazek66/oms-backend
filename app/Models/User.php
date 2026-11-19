@@ -20,6 +20,7 @@ use Spatie\Activitylog\Traits\LogsActivity;
 use Illuminate\Database\Eloquent\SoftDeletes;
 
 #[Fillable(['name','job_title', 'email', 'password', 'role', 'salary',
+        'default_task_rate', 'commission_type', 'commission_rate',
         'has_custom_permissions', 'phone','work_type', 'work_start_time', 'work_end_time', 'daily_work_hours', 'work_start_day', 'work_end_day', 'working_days'])]
 #[Hidden(['password', 'remember_token'])]
 class User extends Authenticatable
@@ -44,6 +45,8 @@ class User extends Authenticatable
             'daily_work_hours' => 'float',
             'working_days' => 'array',
             'salary' => 'decimal:2',
+            'default_task_rate' => 'decimal:2',
+            'commission_rate' => 'decimal:2',
         ];
     }
 
@@ -211,5 +214,15 @@ class User extends Authenticatable
 
         $userCodes = $this->getPermissionCodes();
         return !empty(array_intersect($permissionCodes, $userCodes));
+    }
+
+    public function financialCommissions()
+    {
+        return $this->hasMany(\App\Modules\Finance\Models\FinancialCommission::class);
+    }
+
+    public function managedClients()
+    {
+        return $this->hasMany(Client::class, 'sales_rep_id');
     }
 }

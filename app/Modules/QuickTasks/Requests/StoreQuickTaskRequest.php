@@ -27,6 +27,9 @@ class StoreQuickTaskRequest extends FormRequest
             
             // التحقق من أن التاريخ صالح وأنه في المستقبل (بعد الوقت الحالي)
             'deadline' => 'required|date|after:now',
+            'estimated_hours' => 'nullable|numeric|min:0.1|max:48',
+            'task_cost' => 'nullable|numeric|min:0',
+            'is_urgent' => 'nullable|boolean',
         ];
     }
 

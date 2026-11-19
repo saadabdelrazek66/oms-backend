@@ -44,6 +44,22 @@ class UserRequest extends FormRequest
         } elseif ($this->has('salary') && ($this->input('salary') === '' || $this->input('salary') === null)) {
             $this->merge(['salary' => null]);
         }
+
+        // تطهير المدخلات المالية الأخرى
+        foreach (['default_task_rate', 'commission_rate'] as $field) {
+            if ($this->has($field) && $this->input($field) !== null && $this->input($field) !== '') {
+                $val = (string) $this->input($field);
+                $arabicEastern = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩', '٫'];
+                $latinWestern  = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '.'];
+                $val = str_replace($arabicEastern, $latinWestern, $val);
+                $val = preg_replace('/[,\s٬،]/u', '', $val);
+                $val = preg_replace('/(EGP|egp|L\.?E\.?|ج\.?م\.?|جنيه|%)/u', '', $val);
+                $val = trim($val);
+                $this->merge([$field => $val === '' ? null : $val]);
+            } elseif ($this->has($field) && ($this->input($field) === '' || $this->input($field) === null)) {
+                $this->merge([$field => null]);
+            }
+        }
     }
 
     /**
@@ -106,6 +122,25 @@ class UserRequest extends FormRequest
                 'nullable',
                 'numeric',
                 'min:1000',
+                'max:1000000',
+                'regex:/^\d+(\.\d{1,2})?$/',
+            ],
+
+            // مستحقات العمل بالتاسك
+            'default_task_rate' => [
+                'nullable',
+                'numeric',
+                'min:0',
+                'max:1000000',
+                'regex:/^\d+(\.\d{1,2})?$/',
+            ],
+
+            // مستحقات العمل بالعمولة
+            'commission_type' => 'nullable|string|in:percentage,fixed',
+            'commission_rate' => [
+                'nullable',
+                'numeric',
+                'min:0',
                 'max:1000000',
                 'regex:/^\d+(\.\d{1,2})?$/',
             ],

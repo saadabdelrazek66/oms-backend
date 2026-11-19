@@ -26,12 +26,13 @@ class SalaryProcessingService
 
         if ($existing) {
             $user = User::find($userId);
+            $existingDate = $existing->transaction_date ? (is_string($existing->transaction_date) ? substr($existing->transaction_date, 0, 10) : $existing->transaction_date->format('Y-m-d')) : null;
             return [
                 'is_paid' => true,
                 'transaction_id' => $existing->id,
                 'transaction_number' => $existing->transaction_number,
                 'amount' => (string) $existing->amount,
-                'transaction_date' => $existing->transaction_date,
+                'transaction_date' => $existingDate,
                 'payment_method' => $existing->payment_method->labelAr(),
                 'account_name' => $existing->account?->name,
                 'user_name' => $user?->name ?? $existing->beneficiary_name,
@@ -39,7 +40,7 @@ class SalaryProcessingService
                     'id' => $existing->id,
                     'transaction_number' => $existing->transaction_number,
                     'amount' => (string) $existing->amount,
-                    'transaction_date' => $existing->transaction_date,
+                    'transaction_date' => $existingDate,
                     'payment_method' => $existing->payment_method->labelAr(),
                     'account_name' => $existing->account?->name,
                 ],
@@ -61,8 +62,16 @@ class SalaryProcessingService
         $salaryCategory = FinancialCategory::where('slug', 'salaries')->first();
         $salaryCategoryId = $salaryCategory ? $salaryCategory->id : null;
 
-        // 2. جميع الموظفين النشطين في النظام
-        $users = User::orderBy('name', 'asc')->get();
+        // 2. موظفو النظام المشمولون بنظام الراتب الشهري (من الشركة أو عن بعد)
+        $users = User::where(function ($q) {
+            $q->whereIn('work_type', [\App\Enums\WorkType::ONSITE, \App\Enums\WorkType::REMOTE])
+              ->orWhere(function ($sub) {
+                  $sub->where('work_type', '!=', \App\Enums\WorkType::PER_TASK)
+                      ->whereNotNull('salary');
+              });
+        })
+        ->orderBy('name', 'asc')
+        ->get();
 
         // 3. كل المعاملات المصروفة لهذا الشهر في بند الرواتب
         $paidTransactionsQuery = FinancialTransaction::with(['account', 'creator'])
@@ -108,6 +117,8 @@ class SalaryProcessingService
                     $paidEmployeesCount++;
                 }
 
+                $trxDateFormatted = $trx->transaction_date ? (is_string($trx->transaction_date) ? substr($trx->transaction_date, 0, 10) : $trx->transaction_date->format('Y-m-d')) : null;
+
                 $payrollItems[] = [
                     'user_id' => $u->id,
                     'user_name' => $u->name,
@@ -116,6 +127,8 @@ class SalaryProcessingService
                     'job_title' => $u->job_title,
                     'role' => $isManager ? 'manager' : 'employee',
                     'role_label' => $isManager ? 'مدير' : 'موظف',
+                    'work_type' => $u->work_type?->value ?? 'onsite',
+                    'work_type_label' => $u->work_type?->label() ?? 'من مقر العمل',
                     'base_salary' => $u->salary ? (string) $u->salary : null,
                     'is_system_user' => true,
                     'status' => 'paid',
@@ -123,14 +136,14 @@ class SalaryProcessingService
                     'transaction_id' => $trx->id,
                     'transaction_number' => $trx->transaction_number,
                     'amount_paid' => (string) $trx->amount,
-                    'payment_date' => $trx->transaction_date,
+                    'payment_date' => $trxDateFormatted,
                     'payment_method' => $trx->payment_method->labelAr(),
                     'account_name' => $trx->account ? $trx->account->name : null,
                     'payment_details' => [
                         'transaction_id' => $trx->id,
                         'transaction_number' => $trx->transaction_number,
                         'amount' => (string) $trx->amount,
-                        'transaction_date' => $trx->transaction_date,
+                        'transaction_date' => $trxDateFormatted,
                         'account_name' => $trx->account ? $trx->account->name : null,
                         'payment_method' => $trx->payment_method->labelAr(),
                     ],
@@ -151,6 +164,8 @@ class SalaryProcessingService
                     'job_title' => $u->job_title,
                     'role' => $isManager ? 'manager' : 'employee',
                     'role_label' => $isManager ? 'مدير' : 'موظف',
+                    'work_type' => $u->work_type?->value ?? 'onsite',
+                    'work_type_label' => $u->work_type?->label() ?? 'من مقر العمل',
                     'base_salary' => $u->salary ? (string) $u->salary : null,
                     'is_system_user' => true,
                     'status' => 'unpaid',
@@ -172,6 +187,8 @@ class SalaryProcessingService
             $totalPaid = bcadd($totalPaid, (string) $ext->amount, 2);
             $paidCount++;
 
+            $extDateFormatted = $ext->transaction_date ? (is_string($ext->transaction_date) ? substr($ext->transaction_date, 0, 10) : $ext->transaction_date->format('Y-m-d')) : null;
+
             $payrollItems[] = [
                 'user_id' => null,
                 'user_name' => $ext->beneficiary_name,
@@ -186,14 +203,14 @@ class SalaryProcessingService
                 'transaction_id' => $ext->id,
                 'transaction_number' => $ext->transaction_number,
                 'amount_paid' => (string) $ext->amount,
-                'payment_date' => $ext->transaction_date,
+                'payment_date' => $extDateFormatted,
                 'payment_method' => $ext->payment_method->labelAr(),
                 'account_name' => $ext->account ? $ext->account->name : null,
                 'payment_details' => [
                     'transaction_id' => $ext->id,
                     'transaction_number' => $ext->transaction_number,
                     'amount' => (string) $ext->amount,
-                    'transaction_date' => $ext->transaction_date,
+                    'transaction_date' => $extDateFormatted,
                     'account_name' => $ext->account ? $ext->account->name : null,
                     'payment_method' => $ext->payment_method->labelAr(),
                 ],

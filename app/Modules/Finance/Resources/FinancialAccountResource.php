@@ -24,6 +24,7 @@ class FinancialAccountResource extends JsonResource
             'name' => $this->name,
             'type' => $typeEnum?->value ?? $this->type,
             'type_label' => $typeEnum?->label() ?? $this->type,
+            'bank_name' => $this->bank_name,
             'account_number' => $this->account_number,
             'balance' => (string) ($this->current_balance ?? '0.00'),
             'current_balance' => (string) ($this->current_balance ?? '0.00'),

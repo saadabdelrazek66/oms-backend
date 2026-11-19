@@ -84,6 +84,26 @@ class FinancialReportService
         $expenseBreakdown = array_values($expenseByCategory);
         usort($expenseBreakdown, fn($a, $b) => bccomp($b['total'], $a['total'], 2));
 
+        // حساب النسبة المئوية لكل قسم من إجمالي الإيرادات
+        $totalIncomeFloat = (float) $totalIncome;
+        foreach ($incomeBreakdown as &$item) {
+            $itemTotalFloat = (float) $item['total'];
+            $item['percentage'] = $totalIncomeFloat > 0
+                ? round(($itemTotalFloat / $totalIncomeFloat) * 100, 1)
+                : 0.0;
+        }
+        unset($item);
+
+        // حساب النسبة المئوية لكل قسم من إجمالي المصروفات
+        $totalExpenseFloat = (float) $totalExpense;
+        foreach ($expenseBreakdown as &$item) {
+            $itemTotalFloat = (float) $item['total'];
+            $item['percentage'] = $totalExpenseFloat > 0
+                ? round(($itemTotalFloat / $totalExpenseFloat) * 100, 1)
+                : 0.0;
+        }
+        unset($item);
+
         return [
             'period' => [
                 'start_date' => $startDate,

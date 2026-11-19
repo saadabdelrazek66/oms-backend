@@ -6,6 +6,7 @@ use App\Models\Client;
 use App\Models\User;
 use App\Modules\Finance\Enums\AccountType;
 use App\Modules\Finance\Enums\PaymentMethod;
+use App\Modules\Finance\Enums\RevenueNature;
 use App\Modules\Finance\Enums\TransactionStatus;
 use App\Modules\Finance\Enums\TransactionType;
 use App\Modules\Finance\Models\FinancialAccount;
@@ -111,7 +112,7 @@ class TransactionService
                 'beneficiary_name' => $beneficiaryName,
                 'revenue_nature' => $data['revenue_nature'] ?? null,
                 'project_id' => $data['project_id'] ?? null,
-                'salary_month' => $data['salary_month'] ?? null,
+                'salary_month' => $data['salary_month'] ?? (($data['type'] === TransactionType::INCOME->value && ($data['revenue_nature'] ?? null) === RevenueNature::RETAINER->value) ? date('Y-m', strtotime($data['transaction_date'])) : null),
                 'transaction_date' => $data['transaction_date'],
                 'created_by' => $user?->id,
                 'description' => $data['description'] ?? null,
@@ -122,6 +123,15 @@ class TransactionService
             // 7. تحديث رصيد الخزينة بالدقة المطلقة إن كانت المعاملة مكتملة
             if ($status === TransactionStatus::COMPLETED) {
                 $this->applyBalanceEffect($account, $transaction->type, $amount);
+            }
+
+            // 8. احتساب وقيد عمولة المبيعات آلياً إن كانت المعاملة إيراد لعميل
+            if ($status === TransactionStatus::COMPLETED && ($transaction->type === TransactionType::INCOME || $transaction->type === TransactionType::INCOME->value)) {
+                try {
+                    app(CommissionService::class)->recordCommissionForIncome($transaction);
+                } catch (\Throwable $e) {
+                    \Illuminate\Support\Facades\Log::error("Failed to auto-record commission for transaction {$transaction->id}: " . $e->getMessage());
+                }
             }
 
             return $transaction->load(['category', 'account', 'creator', 'project']);
@@ -164,6 +174,20 @@ class TransactionService
                 'voided_at' => now(),
                 'void_reason' => $reason,
             ]);
+
+            // عكس وإلغاء الاستحقاقات التابعة للمعاملة المبطلة
+            \App\Modules\Finance\Models\FinancialCommission::where('source_transaction_id', $transaction->id)
+                ->where('status', 'pending')
+                ->update(['status' => 'cancelled', 'notes' => 'تم إلغاء الاستحقاق تلقائياً لإبطال معاملة الإيراد']);
+
+            \App\Modules\Finance\Models\FinancialCommission::where('paid_transaction_id', $transaction->id)
+                ->update(['status' => 'pending', 'paid_transaction_id' => null, 'paid_at' => null]);
+
+            \App\Models\Task::where('financial_transaction_id', $transaction->id)
+                ->update(['settlement_status' => 'unpaid', 'settled_at' => null, 'financial_transaction_id' => null]);
+
+            \App\Modules\QuickTasks\Models\QuickTask::where('financial_transaction_id', $transaction->id)
+                ->update(['settlement_status' => 'unpaid', 'settled_at' => null, 'financial_transaction_id' => null]);
 
             return $transaction->fresh(['category', 'account', 'creator', 'voider']);
         });
@@ -270,7 +294,7 @@ class TransactionService
                 'beneficiary_name' => $beneficiaryName,
                 'revenue_nature' => array_key_exists('revenue_nature', $data) ? $data['revenue_nature'] : $transaction->revenue_nature,
                 'project_id' => array_key_exists('project_id', $data) ? $data['project_id'] : $transaction->project_id,
-                'salary_month' => array_key_exists('salary_month', $data) ? $data['salary_month'] : $transaction->salary_month,
+                'salary_month' => array_key_exists('salary_month', $data) ? $data['salary_month'] : (($newType === TransactionType::INCOME && (($data['revenue_nature'] ?? ($transaction->revenue_nature instanceof \BackedEnum ? $transaction->revenue_nature->value : $transaction->revenue_nature))) === RevenueNature::RETAINER->value) ? date('Y-m', strtotime($data['transaction_date'] ?? $transaction->transaction_date)) : $transaction->salary_month),
                 'transaction_date' => $data['transaction_date'] ?? $transaction->transaction_date,
                 'description' => array_key_exists('description', $data) ? $data['description'] : $transaction->description,
                 'attachment_path' => $data['attachment_path'] ?? $transaction->attachment_path,
