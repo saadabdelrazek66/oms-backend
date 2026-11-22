@@ -216,4 +216,30 @@ class FinancialTransactionController extends Controller
             'تم إلغاء المعاملة المالية وعكس أثرها على الحساب بنجاح'
         );
     }
+
+    /**
+     * تنزيل المرفق المالي للمعاملة أو عرضه باسم منظم
+     */
+    public function downloadAttachment(int $id)
+    {
+        $transaction = FinancialTransaction::findOrFail($id);
+
+        if (!$transaction->attachment_path || !\Illuminate\Support\Facades\Storage::disk('public')->exists($transaction->attachment_path)) {
+            return $this->errorResponse('المرفق المطلوب غير موجود في النظام', 404);
+        }
+
+        $extension = pathinfo($transaction->attachment_path, PATHINFO_EXTENSION);
+        $cleanNumber = preg_replace('/[^a-zA-Z0-9_-]/', '', $transaction->transaction_number);
+        $fileName = "Receipt-{$cleanNumber}." . ($extension ?: 'png');
+
+        $isInline = request()->query('inline') == '1';
+        $disposition = $isInline ? 'inline' : 'attachment';
+
+        $headers = [
+            'Content-Disposition' => "{$disposition}; filename=\"{$fileName}\"",
+            'Cache-Control' => 'no-cache, private',
+        ];
+
+        return \Illuminate\Support\Facades\Storage::disk('public')->response($transaction->attachment_path, $fileName, $headers);
+    }
 }

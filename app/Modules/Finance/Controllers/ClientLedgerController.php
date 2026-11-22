@@ -5,9 +5,11 @@ namespace App\Modules\Finance\Controllers;
 use App\Http\Controllers\Controller;
 use App\Modules\Finance\Resources\FinancialTransactionResource;
 use App\Modules\Finance\Services\ClientLedgerService;
+use App\Modules\Finance\Services\ClientStatementExcelExportService;
 use App\Traits\ApiResponseTrait;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class ClientLedgerController extends Controller
 {
@@ -37,6 +39,16 @@ class ClientLedgerController extends Controller
             'projects_breakdown' => $ledger['projects_breakdown'],
             'transactions' => FinancialTransactionResource::collection($ledger['transactions']),
         ], 'تم جلب كشف الحساب المالي للعميل بنجاح');
+    }
+
+    /**
+     * تصدير كشف الحساب المالي الرسمي للعميل إلى ملف Excel فاخر ومعتمد
+     */
+    public function exportExcel(Request $request, int $clientId, ClientStatementExcelExportService $excelService): StreamedResponse
+    {
+        $filters = $request->only(['project_id', 'revenue_nature', 'status', 'start_date', 'end_date']);
+
+        return $excelService->export($clientId, $filters);
     }
 
     /**

@@ -37,6 +37,9 @@ Route::put('/transactions/{id}', [FinancialTransactionController::class, 'update
 Route::post('/transactions/{id}/void', [FinancialTransactionController::class, 'void'])
     ->middleware('permission:finance.void');
 
+Route::get('/transactions/{id}/attachment', [FinancialTransactionController::class, 'downloadAttachment'])
+    ->middleware('permission:finance.view');
+
 // --- 2. الأقسام والتصنيفات (Categories) ---
 Route::get('/categories', [FinancialCategoryController::class, 'index'])
     ->middleware('permission:finance.view');
@@ -76,6 +79,9 @@ Route::get('/clients/summary', [ClientLedgerController::class, 'summary'])
 Route::get('/clients/{clientId}/statement', [ClientLedgerController::class, 'statement'])
     ->middleware('permission:finance.view');
 
+Route::get('/clients/{clientId}/statement/export-excel', [ClientLedgerController::class, 'exportExcel'])
+    ->middleware('permission:finance.view');
+
 Route::get('/clients/{clientId}/check-retainer', [ClientLedgerController::class, 'checkRetainer'])
     ->middleware('permission:finance.view');
 
@@ -95,11 +101,17 @@ Route::get('/salaries/payslip/{transactionId}', [SalaryController::class, 'paysl
 Route::get('/salaries/payslip-by-month/{userId}/{month}', [SalaryController::class, 'payslipByMonth'])
     ->middleware('permission:finance.salaries');
 
+Route::get('/salaries/export-excel', [SalaryController::class, 'exportExcel'])
+    ->middleware('permission:finance.salaries');
+
 // --- 6. التقارير المالية (Financial Reports) ---
 Route::get('/reports/profit-and-loss', [FinancialReportController::class, 'profitAndLoss'])
     ->middleware('permission:finance.reports');
 
 Route::get('/reports/cash-flow', [FinancialReportController::class, 'cashFlow'])
+    ->middleware('permission:finance.reports');
+
+Route::match(['get', 'post'], '/reports/export-excel', [FinancialReportController::class, 'exportExcel'])
     ->middleware('permission:finance.reports');
 
 // --- 7. مستحقات العمل بالتاسك (Per-Task Compensations) ---

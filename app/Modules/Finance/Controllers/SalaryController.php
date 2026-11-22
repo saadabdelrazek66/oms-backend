@@ -3,10 +3,12 @@
 namespace App\Modules\Finance\Controllers;
 
 use App\Http\Controllers\Controller;
+use App\Modules\Finance\Services\PayrollExcelExportService;
 use App\Modules\Finance\Services\SalaryProcessingService;
 use App\Traits\ApiResponseTrait;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class SalaryController extends Controller
 {
@@ -17,6 +19,30 @@ class SalaryController extends Controller
     public function __construct(SalaryProcessingService $salaryProcessingService)
     {
         $this->salaryProcessingService = $salaryProcessingService;
+    }
+
+    /**
+     * تصدير مسير الرواتب والمستحقات والعمولات إلى ملف Excel احترافي
+     */
+    public function exportExcel(Request $request, PayrollExcelExportService $excelService): StreamedResponse
+    {
+        $request->validate([
+            'month' => ['nullable', 'string', 'regex:/^\d{4}-(0[1-9]|1[0-2])$/'],
+            'scope' => ['nullable', 'string', 'in:all,paid,paid_only'],
+            'include_freelancers' => ['nullable'],
+            'include_commissions' => ['nullable'],
+        ]);
+
+        $month = $request->input('month', now()->format('Y-m'));
+        $scope = $request->input('scope', 'all');
+        $includeFreelancers = filter_var($request->input('include_freelancers', true), FILTER_VALIDATE_BOOLEAN);
+        $includeCommissions = filter_var($request->input('include_commissions', true), FILTER_VALIDATE_BOOLEAN);
+
+        return $excelService->export($month, [
+            'scope' => $scope,
+            'include_freelancers' => $includeFreelancers,
+            'include_commissions' => $includeCommissions,
+        ]);
     }
 
     /**

@@ -33,8 +33,11 @@ class ClientLedgerService
             $query->where('revenue_nature', $filters['revenue_nature']);
         }
 
-        if (!empty($filters['status'])) {
-            $query->where('status', $filters['status']);
+        // في كشف الحساب المالي الرسمي: عرض العمليات المعتمدة والنهائية فقط (COMPLETED)
+        // التي كونت الرصيد الفعلي، واستبعاد أي حركات ملغاة ما لم يُطلب صراحة خلاف ذلك
+        $statusFilter = $filters['status'] ?? TransactionStatus::COMPLETED;
+        if ($statusFilter !== 'all') {
+            $query->where('status', $statusFilter);
         }
 
         if (!empty($filters['start_date'])) {
