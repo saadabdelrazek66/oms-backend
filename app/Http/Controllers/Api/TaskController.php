@@ -96,17 +96,43 @@ class TaskController extends Controller
         $whatsappLink = null;
 
         if ($user->role->value === 'manager') {
-            // المدير يبلغ الموظف عند إنشاء مهمة مسندة إليه.
-            if ($task->assignee?->phone) {
-                $message = "مهمة جديدة مسندة إليك!\n\n";
-                $message .= "العنوان: {$task->title}\n";
-                $message .= "المشروع: {$task->project->name}\n";
-                $message .= "الاستحقاق: " . ($task->due_date ?: 'غير محدد');
+            $tplService = app(\App\Services\NotificationTemplateService::class);
+            $tplKey = 'project_task_assigned';
 
-                $whatsappLink = $this->generateWhatsAppLink(
-                    $task->assignee->phone,
-                    $message
-                );
+            // المدير يبلغ الموظف عند إنشاء مهمة مسندة إليه
+            if ($task->assignee?->phone && $tplService->isEnabled($tplKey)) {
+                $templateData = $this->getProjectTaskTemplateData($task, $user->name, $task->assignee->name);
+                $rendered = $tplService->render($tplKey, $templateData, true);
+
+                if (!empty($rendered)) {
+                    $whatsappLink = $this->generateWhatsAppLink(
+                        $task->assignee->phone,
+                        $rendered
+                    );
+                }
+            }
+
+            // 🔔 إشعار داخلي للموظف المسند إليه المهمة
+            if ($task->assigned_to && (int)$task->assigned_to !== (int)$user->id) {
+                try {
+                    $assignee = $task->assignee ?: User::find($task->assigned_to);
+                    if ($assignee) {
+                        $templateData = $this->getProjectTaskTemplateData($task, $user->name, $assignee->name);
+                        $title = $tplService->renderTitle($tplKey, $templateData) ?? 'مهمة مشروع جديدة 📌';
+                        $projectName = $task->project?->name ?? 'المشروع';
+                        $body = "تم إسناد مهمة جديدة لك: \"{$task->title}\" في مشروع {$projectName}.";
+
+                        \Illuminate\Support\Facades\Notification::send($assignee, new \App\Modules\Notifications\Notifications\SystemNotification([
+                            'title' => $title,
+                            'body' => $body,
+                            'url' => "/projects/{$task->project_id}",
+                            'icon' => 'clipboard-check',
+                            'type' => 'project_task_assigned'
+                        ]));
+                    }
+                } catch (\Throwable $e) {
+                    \Illuminate\Support\Facades\Log::warning("Project Task System Notification error: " . $e->getMessage());
+                }
             }
         } else {
             // الموظف يبلغ المدير عند إنشاء مهمة من جانبه.
@@ -195,6 +221,24 @@ class TaskController extends Controller
         if ($user->role->value !== 'manager') {
             // أي تعديل من الموظف يرسل إشعارًا للمدير، وليس فقط in_review.
             $whatsappLink = $this->employeeNotificationLink($task, 'تم تحديث المهمة من الموظف');
+        } else {
+            // المدير قام بتحديث المهمة أو إعادة إسنادها
+            if ($oldAssignedTo !== $newAssignedTo && $task->assignee?->phone) {
+                $tplService = app(\App\Services\NotificationTemplateService::class);
+                $tplKey = 'project_task_assigned';
+
+                if ($tplService->isEnabled($tplKey)) {
+                    $templateData = $this->getProjectTaskTemplateData($task, $user->name, $task->assignee->name);
+                    $rendered = $tplService->render($tplKey, $templateData, true);
+
+                    if (!empty($rendered)) {
+                        $whatsappLink = $this->generateWhatsAppLink(
+                            $task->assignee->phone,
+                            $rendered
+                        );
+                    }
+                }
+            }
         }
 
         return response()->json([
@@ -212,16 +256,58 @@ class TaskController extends Controller
             return null;
         }
 
-        $message = "{$eventTitle}\n\n";
-        $message .= "المهمة: {$task->title}\n";
-        $message .= "المشروع: {$task->project?->name}\n";
-        $message .= "الحالة: " . ($task->status ?: 'غير محددة');
+        $tplService = app(\App\Services\NotificationTemplateService::class);
+        $tplKey = 'project_task_updated';
 
-        if ($task->due_date) {
-            $message .= "\nالاستحقاق: {$task->due_date}";
+        if (!$tplService->isEnabled($tplKey)) {
+            return null;
         }
 
-        return $this->generateWhatsAppLink($manager->phone, $message);
+        $templateData = $this->getProjectTaskTemplateData($task, $manager->name, auth()->user()?->name);
+        $rendered = $tplService->render($tplKey, $templateData, true);
+
+        if (empty($rendered)) {
+            return null;
+        }
+
+        return $this->generateWhatsAppLink($manager->phone, $rendered);
+    }
+
+    /**
+     * تجهيز بيانات واستبدالات قالب إشعارات مهام المشاريع
+     */
+    private function getProjectTaskTemplateData(Task $task, ?string $managerName = null, ?string $employeeName = null): array
+    {
+        $task->loadMissing(['project', 'assignee', 'creator']);
+
+        $assigneeName = $employeeName ?? $task->assignee?->name ?? 'الزميل';
+        $creatorName = $managerName ?? $task->creator?->name ?? auth()->user()?->name ?? 'المدير';
+        $dueDateFormatted = $task->due_date ? (string)$task->due_date : 'غير محدد';
+        $projectName = $task->project?->name ?? 'المشروع';
+        $statusText = match ($task->status) {
+            'todo' => 'قيد الانتظار',
+            'in_progress' => 'قيد التنفيذ',
+            'in_review' => 'قيد المراجعة',
+            'completed' => 'مكتملة',
+            'blocked' => 'متوقفة',
+            default => (string)$task->status ?: 'غير محددة'
+        };
+
+        return [
+            // المفاتيح الأصلية
+            'task_title' => $task->title,
+            'project_name' => $projectName,
+            'status' => $statusText,
+            'due_date' => $dueDateFormatted,
+            // أسماء بديلة لتوافق كامل مع أي قالب يعدله المدير
+            'deadline' => $dueDateFormatted,
+            'assignee_name' => $assigneeName,
+            'employee_name' => $assigneeName,
+            'user_name' => $assigneeName,
+            'creator_name' => $creatorName,
+            'manager_name' => $creatorName,
+            'link' => url("/projects/{$task->project_id}"),
+        ];
     }
 
     private function resolveTaskManager(Task $task)
@@ -239,20 +325,27 @@ class TaskController extends Controller
 
     private function generateWhatsAppLink(?string $phone, string $message): ?string
     {
-        if (!$phone) {
+        if (!$phone || empty(trim($message))) {
             return null;
         }
 
-        // الاحتفاظ بالأرقام فقط، ثم إضافة كود مصر عند الحاجة.
-        $phone = preg_replace('/\D+/', '', $phone);
-        $phone = ltrim($phone, '0');
-
-        if (!str_starts_with($phone, '20')) {
-            $phone = '20' . $phone;
+        // تنظيف وتنسيق الرقم الدولي
+        $cleanPhone = preg_replace('/\D+/', '', $phone);
+        if (str_starts_with($cleanPhone, '00')) {
+            $cleanPhone = substr($cleanPhone, 2);
+        }
+        if (str_starts_with($cleanPhone, '01') && strlen($cleanPhone) === 11) {
+            $cleanPhone = '2' . $cleanPhone;
+        } elseif (str_starts_with($cleanPhone, '1') && strlen($cleanPhone) === 10) {
+            $cleanPhone = '20' . $cleanPhone;
+        } elseif (str_starts_with($cleanPhone, '05') && strlen($cleanPhone) === 10) {
+            $cleanPhone = '966' . substr($cleanPhone, 1);
+        } elseif (str_starts_with($cleanPhone, '0')) {
+            $cleanPhone = ltrim($cleanPhone, '0');
         }
 
-        // rawurlencode يحافظ على المسافات والرموز التعبيرية بصورة متوافقة مع wa.me.
-        return "https://wa.me/{$phone}?text=" . rawurlencode($message);
+        // rawurlencode يحافظ على المسافات والرموز التعبيرية بصورة متوافقة مع wa.me
+        return "https://wa.me/{$cleanPhone}?text=" . rawurlencode($message);
     }
 
     public function destroy(Task $task)

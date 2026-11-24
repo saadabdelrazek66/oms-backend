@@ -63,15 +63,25 @@ class QuickTaskService
             $assignee = User::find($task->assigned_to);
             $creator = $creatorId ? User::find($creatorId) : null;
             if ($assignee && (int)$assignee->id !== (int)$creatorId) {
-                $creatorName = $creator ? $creator->name : 'الإدارة';
-                $deadlineFormatted = $task->deadline ? $task->deadline->format('Y-m-d h:i A') : '';
-                Notification::send($assignee, new SystemNotification([
-                    'title' => 'مهمة سريعة جديدة 🎯',
-                    'body' => "قام {$creatorName} بإسناد مهمة سريعة جديدة لك: \"{$task->title}\"" . ($deadlineFormatted ? " (الديدلاين: {$deadlineFormatted})" : ''),
-                    'url' => "/quick-tasks?task_id={$task->id}",
-                    'icon' => 'clipboard-check',
-                    'type' => 'quick_task_created'
-                ]));
+                $tplService = app(\App\Services\NotificationTemplateService::class);
+                $tplKey = 'quick_task_created';
+
+                if ($tplService->isEnabled($tplKey)) {
+                    $templateData = $this->getQuickTaskTemplateData($task, $assignee, $creator);
+                    $creatorName = $templateData['creator_name'];
+                    $deadlineFormatted = $templateData['deadline'];
+
+                    $title = $tplService->renderTitle($tplKey, $templateData) ?? 'مهمة سريعة جديدة ⚡';
+                    $body = $tplService->render($tplKey, $templateData, false) ?? ("قام {$creatorName} بإسناد مهمة سريعة جديدة لك: \"{$task->title}\"" . ($deadlineFormatted ? " (الديدلاين: {$deadlineFormatted})" : ''));
+
+                    Notification::send($assignee, new SystemNotification([
+                        'title' => $title,
+                        'body' => $body,
+                        'url' => "/quick-tasks?task_id={$task->id}",
+                        'icon' => 'clipboard-check',
+                        'type' => 'quick_task_created'
+                    ]));
+                }
             }
         } catch (\Throwable $e) {
             Log::warning('QuickTask Notification Error (createTask): ' . $e->getMessage());
@@ -124,27 +134,51 @@ class QuickTaskService
         // 🔔 إشعار داخلي: نتيجة المراجعة (اعتماد أو طلب تعديل) للموظف المنفذ
         try {
             $reviewer = $reviewerId ? User::find($reviewerId) : null;
-            $reviewerName = $reviewer ? $reviewer->name : 'الإدارة';
             $assignee = User::find($task->assigned_to);
 
             if ($assignee && (int)$assignee->id !== (int)$reviewerId) {
+                $tplService = app(\App\Services\NotificationTemplateService::class);
+
                 if ($data['status_changed_to'] === 'completed') {
-                    Notification::send($assignee, new SystemNotification([
-                        'title' => 'تم اعتماد المهمة السريعة بنجاح 🎉',
-                        'body' => "تم اعتماد واكتمال مهمتك \"{$task->title}\" بنجاح من قِبل {$reviewerName}.",
-                        'url' => "/quick-tasks?task_id={$task->id}",
-                        'icon' => 'check-circle',
-                        'type' => 'quick_task_approved'
-                    ]));
+                    $tplKey = 'quick_task_approved';
+                    if ($tplService->isEnabled($tplKey)) {
+                        $templateData = $this->getQuickTaskTemplateData($task, $assignee, null, $reviewer);
+                        $reviewerName = $templateData['reviewer_name'];
+
+                        $title = $tplService->renderTitle($tplKey, $templateData) ?? 'اعتماد مهمة سريعة ✅';
+                        $body = $tplService->render($tplKey, $templateData, false) ?? "تم اعتماد واكتمال مهمتك \"{$task->title}\" بنجاح من قِبل {$reviewerName}.";
+
+                        Notification::send($assignee, new SystemNotification([
+                            'title' => $title,
+                            'body' => $body,
+                            'url' => "/quick-tasks?task_id={$task->id}",
+                            'icon' => 'check-circle',
+                            'type' => 'quick_task_approved'
+                        ]));
+                    }
                 } elseif ($data['status_changed_to'] === 'rejected') {
-                    $notes = !empty($data['feedback_text']) ? ' ملاحظات: ' . Str::limit($data['feedback_text'], 60) : '';
-                    Notification::send($assignee, new SystemNotification([
-                        'title' => 'طلب تعديل وملاحظات على المهمة ⚠️',
-                        'body' => "طلب {$reviewerName} تعديلات على مهمة \"{$task->title}\".{$notes}",
-                        'url' => "/quick-tasks?task_id={$task->id}",
-                        'icon' => 'exclamation-circle',
-                        'type' => 'quick_task_rejected'
-                    ]));
+                    $tplKey = 'quick_task_rejected';
+                    if ($tplService->isEnabled($tplKey)) {
+                        $feedbackText = $data['feedback_text'] ?? 'يرجى مراجعة الملاحظات المسجلة';
+                        $templateData = $this->getQuickTaskTemplateData($task, $assignee, null, $reviewer, [
+                            'rejection_notes' => $feedbackText,
+                            'rejection_reason' => $feedbackText,
+                            'feedback_text' => $feedbackText,
+                        ]);
+                        $reviewerName = $templateData['reviewer_name'];
+                        $notes = !empty($feedbackText) ? ' ملاحظات: ' . \Illuminate\Support\Str::limit($feedbackText, 60) : '';
+
+                        $title = $tplService->renderTitle($tplKey, $templateData) ?? 'ملاحظات على المهمة السريعة ⚠️';
+                        $body = $tplService->render($tplKey, $templateData, false) ?? "طلب {$reviewerName} تعديلات على مهمة \"{$task->title}\".{$notes}";
+
+                        Notification::send($assignee, new SystemNotification([
+                            'title' => $title,
+                            'body' => $body,
+                            'url' => "/quick-tasks?task_id={$task->id}",
+                            'icon' => 'exclamation-circle',
+                            'type' => 'quick_task_rejected'
+                        ]));
+                    }
                 }
             }
         } catch (\Throwable $e) {
@@ -205,13 +239,24 @@ class QuickTaskService
             }
 
             if ($recipients->isNotEmpty()) {
-                Notification::send($recipients->unique('id'), new SystemNotification([
-                    'title' => 'تسليم مهمة سريعة للمراجعة 🚀',
-                    'body' => "قام {$employeeName} بتسليم مهمة \"{$task->title}\" للمراجعة والاعتماد.",
-                    'url' => "/quick-tasks?task_id={$task->id}",
-                    'icon' => 'paper-plane',
-                    'type' => 'quick_task_submitted'
-                ]));
+                $tplService = app(\App\Services\NotificationTemplateService::class);
+                $tplKey = 'quick_task_submitted';
+
+                if ($tplService->isEnabled($tplKey)) {
+                    $templateData = $this->getQuickTaskTemplateData($task, $submittingUser, $task->creator);
+                    $employeeName = $templateData['assignee_name'];
+
+                    $title = $tplService->renderTitle($tplKey, $templateData) ?? 'تسليم مهمة سريعة للمراجعة 🚀';
+                    $body = $tplService->render($tplKey, $templateData, false) ?? "قام {$employeeName} بتسليم مهمة \"{$task->title}\" للمراجعة والاعتماد.";
+
+                    Notification::send($recipients->unique('id'), new SystemNotification([
+                        'title' => $title,
+                        'body' => $body,
+                        'url' => "/quick-tasks?task_id={$task->id}",
+                        'icon' => 'paper-plane',
+                        'type' => 'quick_task_submitted'
+                    ]));
+                }
             }
         } catch (\Throwable $e) {
             Log::warning('QuickTask Notification Error (submitTask): ' . $e->getMessage());
@@ -346,5 +391,35 @@ class QuickTaskService
         }
 
         return $deleted;
+    }
+
+    /**
+     * تجهيز بيانات واستبدالات قالب إشعارات المهام السريعة
+     */
+    private function getQuickTaskTemplateData(QuickTask $task, ?User $assignee = null, ?User $creator = null, ?User $reviewer = null, array $extra = []): array
+    {
+        $assigneeUser = $assignee ?? ($task->assigned_to ? User::find($task->assigned_to) : null);
+        $creatorUser = $creator ?? ($task->created_by ? User::find($task->created_by) : null);
+        $reviewerUser = $reviewer ?? (auth()->check() ? auth()->user() : null);
+
+        $assigneeName = $assigneeUser ? $assigneeUser->name : 'الموظف';
+        $creatorName = $creatorUser ? $creatorUser->name : 'المدير';
+        $reviewerName = $reviewerUser ? $reviewerUser->name : $creatorName;
+        $deadlineFormatted = $task->deadline ? $task->deadline->format('Y-m-d h:i A') : '';
+        $rejectionNotes = $extra['rejection_notes'] ?? $extra['feedback_text'] ?? '';
+
+        return array_merge([
+            'task_title' => $task->title ?? 'مهمة سريعة',
+            'deadline' => $deadlineFormatted,
+            'assignee_name' => $assigneeName,
+            'creator_name' => $creatorName,
+            'reviewer_name' => $reviewerName,
+            // Aliases
+            'employee_name' => $assigneeName,
+            'user_name' => $assigneeName,
+            'manager_name' => $creatorName,
+            'rejection_notes' => $rejectionNotes,
+            'rejection_reason' => $rejectionNotes,
+        ], $extra);
     }
 }

@@ -482,15 +482,20 @@ class PlanPostController extends Controller
 
         // --- 7. الإشعارات وتوليد حمولة الواتساب ---
         $whatsappPayload = null;
+        $templateService = app(\App\Services\NotificationTemplateService::class);
 
         if ($shouldNotifyDelivery) {
             $whatsappPayload = $this->generateWhatsAppPayload('delivered', $post);
 
             // 🔔 إشعار: تسليم بوست للمراجعة (للمديرين)
+            $templateData = $this->getPostTemplateData($post, 'delivered');
+            $title = $templateService->renderTitle('post_delivered', $templateData) ?? 'بوست بانتظار المراجعة ⏳';
+            $body = $templateService->render('post_delivered', $templateData, false) ?? "تم تسليم بوست جديد للمراجعة بتاريخ {$this->formatTargetDate($post->target_date)}.";
+
             $managers = User::where('role', 'manager')->get();
             Notification::send($managers, new SystemNotification([
-                'title' => 'بوست بانتظار المراجعة ⏳',
-                'body' => "تم تسليم بوست جديد للمراجعة بتاريخ {$this->formatTargetDate($post->target_date)}.",
+                'title' => $title,
+                'body' => $body,
                 'url' => $planUrl,
                 'icon' => 'clock'
             ]));
@@ -522,10 +527,14 @@ class PlanPostController extends Controller
             $whatsappPayload = $this->generateWhatsAppPayload('rejected', $post, $phoneNumbers);
 
             // 🔔 إشعار: رفض البوست وطلب التعديل (للمعنيين بالبوست)
+            $templateData = $this->getPostTemplateData($post, 'rejected');
+            $title = $templateService->renderTitle('post_rejected', $templateData) ?? 'تعديلات مطلوبة على البوست ⚠️';
+            $body = $templateService->render('post_rejected', $templateData, false) ?? "تم رفض البوست الخاص بتاريخ {$this->formatTargetDate($post->target_date)}، يرجى التعديل.";
+
             $usersToNotify = User::whereIn('id', $targetUserIds)->get();
             Notification::send($usersToNotify, new SystemNotification([
-                'title' => 'تعديلات مطلوبة على البوست ⚠️',
-                'body' => "تم رفض البوست الخاص بتاريخ {$this->formatTargetDate($post->target_date)}، يرجى التعديل.",
+                'title' => $title,
+                'body' => $body,
                 'url' => $planUrl,
                 'icon' => 'exclamation-circle'
             ]));
@@ -536,9 +545,13 @@ class PlanPostController extends Controller
             if ($post->designer_id) {
                 $designer = User::find($post->designer_id);
                 if ($designer) {
+                    $templateData = $this->getPostTemplateData($post, 'department_approved');
+                    $title = $templateService->renderTitle('post_department_approved', $templateData) ?? 'تم اعتماد البوست ✅';
+                    $body = $templateService->render('post_department_approved', $templateData, false) ?? "تم اعتماد البوست الخاص بتاريخ {$this->formatTargetDate($post->target_date)} وهو جاهز للنشر.";
+
                     Notification::send($designer, new SystemNotification([
-                        'title' => 'تم اعتماد البوست ✅',
-                        'body' => "تم اعتماد البوست الخاص بتاريخ {$this->formatTargetDate($post->target_date)} وهو جاهز للنشر.",
+                        'title' => $title,
+                        'body' => $body,
                         'url' => $planUrl,
                         'icon' => 'check-circle'
                     ]));
@@ -688,6 +701,7 @@ class PlanPostController extends Controller
 
         // --- توليد إشعارات النظام والواتساب بناءً على النتيجة النهائية للعملية ---
         $whatsappPayload = null;
+        $templateService = app(\App\Services\NotificationTemplateService::class);
 
         if ($request->status === 'مرفوض') {
             $whatsappPayload = $this->generateWhatsAppPayload('rejected', $post);
@@ -696,9 +710,13 @@ class PlanPostController extends Controller
             if ($post->designer_id) {
                 $designer = User::find($post->designer_id);
                 if ($designer) {
+                    $templateData = $this->getPostTemplateData($post, 'rejected');
+                    $title = $templateService->renderTitle('post_rejected', $templateData) ?? 'تم رفض البوست ⚠️';
+                    $body = $templateService->render('post_rejected', $templateData, false) ?? "تم رفض البوست الخاص بك لتاريخ {$this->formatTargetDate($post->target_date)}، يرجى مراجعة الملاحظات وتعديله.";
+
                     Notification::send($designer, new SystemNotification([
-                        'title' => 'تم رفض البوست ⚠️',
-                        'body' => "تم رفض البوست الخاص بك لتاريخ {$this->formatTargetDate($post->target_date)}، يرجى مراجعة الملاحظات وتعديله.",
+                        'title' => $title,
+                        'body' => $body,
                         'url' => $planUrl,
                         'icon' => 'exclamation-circle'
                     ]));
@@ -712,9 +730,13 @@ class PlanPostController extends Controller
                 if ($post->designer_id) {
                     $designer = User::find($post->designer_id);
                     if ($designer) {
+                        $templateData = $this->getPostTemplateData($post, 'manager_approved');
+                        $title = $templateService->renderTitle('post_manager_approved', $templateData) ?? 'اعتماد نهائي للبوست ✅';
+                        $body = $templateService->render('post_manager_approved', $templateData, false) ?? "تم الاعتماد النهائي للبوست بتاريخ {$this->formatTargetDate($post->target_date)} من قبل المدير.";
+
                         Notification::send($designer, new SystemNotification([
-                            'title' => 'اعتماد نهائي للبوست ✅',
-                            'body' => "تم الاعتماد النهائي للبوست بتاريخ {$this->formatTargetDate($post->target_date)} من قبل المدير.",
+                            'title' => $title,
+                            'body' => $body,
                             'url' => $planUrl,
                             'icon' => 'check-circle'
                         ]));
@@ -724,10 +746,14 @@ class PlanPostController extends Controller
                 $whatsappPayload = $this->generateWhatsAppPayload('department_approved', $post);
                 
                 // 🔔 إشعار: إجماع القسم واكتمال المراجعة (للمديرين)
+                $templateData = $this->getPostTemplateData($post, 'department_approved');
+                $title = $templateService->renderTitle('post_department_approved', $templateData) ?? 'بوست جاهز للاعتماد النهائي ⏳';
+                $body = $templateService->render('post_department_approved', $templateData, false) ?? "تم اعتماد البوست بتاريخ {$this->formatTargetDate($post->target_date)} من قبل القسم وهو بانتظار مراجعتك النهائية.";
+
                 $managers = User::where('role', 'manager')->get();
                 Notification::send($managers, new SystemNotification([
-                    'title' => 'بوست جاهز للاعتماد النهائي ⏳',
-                    'body' => "تم اعتماد البوست بتاريخ {$this->formatTargetDate($post->target_date)} من قبل القسم وهو بانتظار مراجعتك النهائية.",
+                    'title' => $title,
+                    'body' => $body,
                     'url' => $planUrl,
                     'icon' => 'clock'
                 ]));
@@ -778,9 +804,14 @@ class PlanPostController extends Controller
                              ->get()
                              ->unique('id'); // منع التكرار إذا كان المراجع هو نفسه مدير
 
+        $templateData = $this->getPostTemplateData($post, 'resubmitted');
+        $templateService = app(\App\Services\NotificationTemplateService::class);
+        $title = $templateService->renderTitle('post_resubmitted', $templateData) ?? 'إعادة تسليم بوست 🔄';
+        $body = $templateService->render('post_resubmitted', $templateData, false) ?? "تم تعديل وإعادة تسليم البوست الخاص بتاريخ {$this->formatTargetDate($post->target_date)} للمراجعة.";
+
         Notification::send($usersToNotify, new SystemNotification([
-            'title' => 'إعادة تسليم بوست 🔄',
-            'body' => "تم تعديل وإعادة تسليم البوست الخاص بتاريخ {$this->formatTargetDate($post->target_date)} للمراجعة.",
+            'title' => $title,
+            'body' => $body,
             'url' => $planUrl,
             'icon' => 'refresh'
         ]));
@@ -883,10 +914,14 @@ class PlanPostController extends Controller
             $designer = User::find($post->designer_id);
             if ($designer) {
                 $clientName = $plan && $plan->client ? $plan->client->name : 'العميل';
+                $templateData = $this->getPostTemplateData($post, 'execution_started');
+                $templateService = app(\App\Services\NotificationTemplateService::class);
+                $title = $templateService->renderTitle('post_execution_started', $templateData) ?? 'تم تكليفك ببوست جديد 🚀';
+                $body = $templateService->render('post_execution_started', $templateData, false) ?? "تم إعطاء إشارة البدء لك لتنفيذ بوست بتاريخ {$this->formatTargetDate($post->target_date)} الخاص بـ {$clientName}.";
                 
                 Notification::send($designer, new SystemNotification([
-                    'title' => 'تم تكليفك ببوست جديد 🚀',
-                    'body' => "تم إعطاء إشارة البدء لك لتنفيذ بوست بتاريخ {$this->formatTargetDate($post->target_date)} الخاص بـ {$clientName}.",
+                    'title' => $title,
+                    'body' => $body,
                     'url' => "/plan-board/{$plan->id}",
                     'icon' => 'play'
                 ]));
@@ -903,11 +938,97 @@ class PlanPostController extends Controller
     }
 
 
+    /**
+     * تجهيز مصفوفة بيانات المتغيرات الشاملة لقوالب المنشورات
+     */
+    private function getPostTemplateData(PlanPost $post, ?string $event = null, array $extra = []): array
+    {
+        $post->loadMissing('contentPlan.client');
+        $client = $post->contentPlan?->client;
+        $clientName = $client?->name ?? 'العميل';
+        $planName = $post->contentPlan?->name ?? 'غير محدد';
+        $postType = $post->post_type ?? 'غير محدد';
+
+        $plannedDate = $post->target_date ?? $post->deadline;
+        $plannedDateStr = 'غير محدد';
+        if ($plannedDate) {
+            $plannedDateStr = is_string($plannedDate) ? $plannedDate : $plannedDate->format('Y-m-d');
+        }
+
+        $designer = $post->designer_id ? User::find($post->designer_id) : null;
+        $designerName = $designer?->name ?? 'الزميل المنفذ';
+
+        $lastRejection = '';
+        $reviewerName = auth()->user()?->name ?? 'المراجع';
+        if (is_array($post->manager_rejection_history) && count($post->manager_rejection_history) > 0) {
+            $lastItem = end($post->manager_rejection_history);
+            $lastRejection = is_array($lastItem) ? ($lastItem['reason'] ?? $lastItem['note'] ?? '') : (string)$lastItem;
+            $reviewerName = is_array($lastItem) ? ($lastItem['reviewer_name'] ?? 'المدير') : 'المدير';
+        } elseif (is_array($post->rejection_history) && count($post->rejection_history) > 0) {
+            $lastItem = end($post->rejection_history);
+            $lastRejection = is_array($lastItem) ? ($lastItem['reason'] ?? $lastItem['note'] ?? '') : (string)$lastItem;
+            $reviewerName = is_array($lastItem) ? ($lastItem['reviewer_name'] ?? 'المراجع') : 'المراجع';
+        }
+
+        $deliveryLinks = $post->delivery_links ?: ($post->reference_link ?: 'غير محدد');
+        $planId = $post->content_plan_id ?? ($post->contentPlan ? $post->contentPlan->id : null);
+        $planUrl = $planId ? url("/plan-board/{$planId}") : url("/content-plans");
+
+        return array_merge([
+            // أسماء المنفذ والمصمم
+            'designer_name' => $designerName,
+            'employee_name' => $designerName,
+            'assignee_name' => $designerName,
+            'user_name' => $designerName,
+
+            // المراجع والمدير
+            'reviewer_name' => $reviewerName,
+            'manager_name' => auth()->user()?->name ?? 'المدير',
+
+            // بيانات الخطة والمنشور
+            'client_name' => $clientName,
+            'plan_name' => $planName,
+            'post_type' => $postType,
+            'target_date' => $plannedDateStr,
+            'planned_date' => $plannedDateStr,
+
+            // الروابط
+            'delivery_links' => $deliveryLinks,
+            'reference_link' => $post->reference_link ?: '',
+            'link' => $planUrl,
+            'plan_url' => $planUrl,
+
+            // الملاحظات وأسباب الرفض
+            'rejection_notes' => $lastRejection ?: 'يرجى مراجعة سجل الرفض باللوحة',
+            'rejection_reason' => $lastRejection ?: 'يرجى مراجعة سجل الرفض باللوحة',
+            'notes' => $lastRejection ?: '',
+        ], $extra);
+    }
+
     // ==========================================
     // ---- دالة تجهيز إشعارات الواتساب (WhatsApp Payload)
     // ==========================================
-    private function generateWhatsAppPayload($event, PlanPost $post)
+    private function generateWhatsAppPayload($event, PlanPost $post, $phoneNumbers = null)
     {
+        $templateKey = match ($event) {
+            'execution_started' => 'post_execution_started',
+            'delivered' => 'post_delivered',
+            'rejected' => 'post_rejected',
+            'resubmitted' => 'post_resubmitted',
+            'department_approved' => 'post_department_approved',
+            'manager_approved' => 'post_manager_approved',
+            default => null
+        };
+
+        $templateService = app(\App\Services\NotificationTemplateService::class);
+        if ($templateKey) {
+            $template = $templateService->getTemplate($templateKey);
+            if ($template && !$template->is_enabled) {
+                // القالب معطل صراحة من المدير
+                return null;
+            }
+        }
+
         $payload = [
             'message' => '',
             'recipients' => [],
@@ -929,17 +1050,19 @@ class PlanPostController extends Controller
             ->first();
         $responsibleUser = $responsibleRecord ? \App\Models\User::find($responsibleRecord->user_id) : null;
 
-        // --- تجهيز "مربع التفاصيل" الموحد لجميع الرسائل ---
-        $planName = $post->contentPlan?->name ?? 'غير محدد';
-        $postType = $post->post_type ?? 'غير محدد';
+        $templateData = $this->getPostTemplateData($post, $event);
 
-        // معالجة تاريخ النشر المخطط (أو الديدلاين كبديل إذا لم يكن متوفراً)
-        $plannedDate = $post->target_date ?? $post->deadline;
-        $plannedDateStr = 'غير محدد';
-        if ($plannedDate) {
-            $plannedDateStr = is_string($plannedDate) ? $plannedDate : $plannedDate->format('Y-m-d');
+        if ($templateKey) {
+            $rendered = $templateService->render($templateKey, $templateData, true);
+            if (!empty($rendered)) {
+                $payload['message'] = $rendered;
+            }
         }
 
+        // تجهيز البديل الكلاسيكي في حال عدم وجود قالب
+        $planName = $templateData['plan_name'];
+        $postType = $templateData['post_type'];
+        $plannedDateStr = $templateData['target_date'];
         $postContext = "\n\n📌 *تفاصيل المنشور:*\n";
         $postContext .= "▪️ الخطة: {$planName}\n";
         $postContext .= "▪️ النوع: {$postType}\n";
@@ -948,7 +1071,9 @@ class PlanPostController extends Controller
         // 2. صياغة الرسالة وتحديد المستلمين بناءً على الحدث
         switch ($event) {
             case 'execution_started':
-                $payload['message'] = "🚀 *تكليف بمهمة جديدة*\nمرحباً {$designer?->name}،\nتم تكليفك بمنشور جديد وبدأ احتساب وقت التنفيذ." . $postContext . "يرجى مراجعة لوحة العمل للبدء.";
+                if (empty($payload['message'])) {
+                    $payload['message'] = "🚀 *تكليف بمهمة جديدة*\nمرحباً {$designer?->name}،\nتم تكليفك بمنشور جديد وبدأ احتساب وقت التنفيذ." . $postContext . "يرجى مراجعة لوحة العمل للبدء.";
+                }
                 if ($designer && $designer->phone) {
                     $payload['recipients'][] = ['name' => $designer->name, 'phone' => $designer->phone, 'role' => 'المنفذ'];
                 }
@@ -956,7 +1081,9 @@ class PlanPostController extends Controller
 
             case 'delivered':
                 $reviewers = \App\Models\User::whereIn('id', is_array($post->reviewer_ids) ? $post->reviewer_ids : (json_decode($post->reviewer_ids, true) ?? []))->get();
-                $payload['message'] = "✅ *طلب مراجعة منشور*\nمرحباً،\nقام المنفذ بتسليم المنشور وهو جاهز الآن لمراجعتك." . $postContext . "*روابط التسليم:* {$post->delivery_links}";
+                if (empty($payload['message'])) {
+                    $payload['message'] = "✅ *طلب مراجعة منشور*\nمرحباً،\nقام المنفذ بتسليم المنشور وهو جاهز الآن لمراجعتك." . $postContext . "*روابط التسليم:* {$post->delivery_links}";
+                }
                 foreach ($reviewers as $rev) {
                     if ($rev->phone) {
                         $payload['recipients'][] = ['name' => $rev->name, 'phone' => $rev->phone, 'role' => 'المراجع'];
@@ -965,7 +1092,9 @@ class PlanPostController extends Controller
                 break;
 
             case 'rejected':
-                $payload['message'] = "❌ *تنبيه رفض منشور*\nمرحباً،\nعذراً، تم رفض المنشور من قِبل المدير وإعادته لتصحيح الملاحظات." . $postContext . "يرجى من الأطراف المعنية (المنفذ والمراجعين) الاطلاع على (سجل الرفض) في اللوحة للبدء في التعديل فوراً.";
+                if (empty($payload['message'])) {
+                    $payload['message'] = "❌ *تنبيه رفض منشور*\nمرحباً،\nعذراً، تم رفض المنشور من قِبل المدير وإعادته لتصحيح الملاحظات." . $postContext . "يرجى من الأطراف المعنية (المنفذ والمراجعين) الاطلاع على (سجل الرفض) في اللوحة للبدء في التعديل فوراً.";
+                }
 
                 $notifiedIds = [];
                 if ($designer && $designer->phone) {
@@ -991,7 +1120,9 @@ class PlanPostController extends Controller
 
             case 'resubmitted':
                 $reviewers = \App\Models\User::whereIn('id', is_array($post->reviewer_ids) ? $post->reviewer_ids : (json_decode($post->reviewer_ids, true) ?? []))->get();
-                $payload['message'] = "🔄 *إعادة إرسال للمراجعة*\nمرحباً،\nقام المنفذ بتصحيح الملاحظات وإعادة إرسال المنشور لمراجعته من جديد." . $postContext . "*روابط التسليم:* {$post->delivery_links}";
+                if (empty($payload['message'])) {
+                    $payload['message'] = "🔄 *إعادة إرسال للمراجعة*\nمرحباً،\nقام المنفذ بتصحيح الملاحظات وإعادة إرسال المنشور لمراجعته من جديد." . $postContext . "*روابط التسليم:* {$post->delivery_links}";
+                }
                 foreach ($reviewers as $rev) {
                     if ($rev->phone) {
                         $payload['recipients'][] = ['name' => $rev->name, 'phone' => $rev->phone, 'role' => 'المراجع'];
@@ -1000,7 +1131,9 @@ class PlanPostController extends Controller
                 break;
 
             case 'department_approved':
-                $payload['message'] = "🎉 *تمت الموافقة المبدئية*\nمرحباً،\nتمت الموافقة على المنشور من قبل جميع المراجعين (موافقة القسم). وهو الآن في انتظار الاعتماد النهائي من المدير." . $postContext . "عمل رائع! 👏";
+                if (empty($payload['message'])) {
+                    $payload['message'] = "🎉 *تمت الموافقة المبدئية*\nمرحباً،\nتمت الموافقة على المنشور من قبل جميع المراجعين (موافقة القسم). وهو الآن في انتظار الاعتماد النهائي من المدير." . $postContext . "عمل رائع! 👏";
+                }
                 if ($designer && $designer->phone) {
                     $payload['recipients'][] = ['name' => $designer->name, 'phone' => $designer->phone, 'role' => 'المنفذ'];
                 }
@@ -1010,7 +1143,9 @@ class PlanPostController extends Controller
                 break;
 
             case 'manager_approved':
-                $payload['message'] = "🌟 *تم الاعتماد النهائي*\nمرحباً،\nتم اعتماد المنشور نهائياً من قبل المدير وهو جاهز للنشر أو الجدولة." . $postContext . "تسلم إيديكم جميعاً! 🚀";
+                if (empty($payload['message'])) {
+                    $payload['message'] = "🌟 *تم الاعتماد النهائي*\nمرحباً،\nتم اعتماد المنشور نهائياً من قبل المدير وهو جاهز للنشر أو الجدولة." . $postContext . "تسلم إيديكم جميعاً! 🚀";
+                }
                 if ($designer && $designer->phone) {
                     $payload['recipients'][] = ['name' => $designer->name, 'phone' => $designer->phone, 'role' => 'المنفذ'];
                 }
@@ -1018,6 +1153,10 @@ class PlanPostController extends Controller
                     $payload['recipients'][] = ['name' => $responsibleUser->name, 'phone' => $responsibleUser->phone, 'role' => 'مسئول الخطة'];
                 }
                 break;
+        }
+
+        if (empty($payload['message'])) {
+            return null;
         }
 
         return $payload;

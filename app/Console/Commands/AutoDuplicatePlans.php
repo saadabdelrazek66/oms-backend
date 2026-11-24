@@ -84,6 +84,37 @@ class AutoDuplicatePlans extends Command
                             'last_recurrence_handled_at' => now()
                         ]);
 
+                        // إرسال إشعار التجديد التلقائي لفريق العمل
+                        try {
+                            $plan->load('client');
+                            $tplService = app(\App\Services\NotificationTemplateService::class);
+                            $title = $tplService->renderTitle('plan_auto_renewal', [
+                                'client_name' => $plan->client?->name ?? '',
+                                'new_plan_name' => $newPlan->name ?? '',
+                                'start_date' => $newPlan->start_date ? (is_string($newPlan->start_date) ? $newPlan->start_date : $newPlan->start_date->format('Y-m-d')) : '',
+                                'delivery_date' => $newPlan->planned_delivery_date ? (is_string($newPlan->planned_delivery_date) ? $newPlan->planned_delivery_date : $newPlan->planned_delivery_date->format('Y-m-d')) : '',
+                            ]) ?? 'تجديد تلقائي لخطة المحتوى 🔄';
+
+                            $body = $tplService->render('plan_auto_renewal', [
+                                'client_name' => $plan->client?->name ?? '',
+                                'new_plan_name' => $newPlan->name ?? '',
+                                'start_date' => $newPlan->start_date ? (is_string($newPlan->start_date) ? $newPlan->start_date : $newPlan->start_date->format('Y-m-d')) : '',
+                                'delivery_date' => $newPlan->planned_delivery_date ? (is_string($newPlan->planned_delivery_date) ? $newPlan->planned_delivery_date : $newPlan->planned_delivery_date->format('Y-m-d')) : '',
+                            ], false);
+
+                            if ($body) {
+                                \Illuminate\Support\Facades\Notification::send($newPlan->users, new \App\Modules\Notifications\Notifications\SystemNotification([
+                                    'title' => $title,
+                                    'body' => $body,
+                                    'url' => "/plan-board/{$newPlan->id}",
+                                    'icon' => 'refresh',
+                                    'type' => 'plan_auto_renewal'
+                                ]));
+                            }
+                        } catch (\Throwable $ne) {
+                            Log::warning("Auto-renewal notification error: " . $ne->getMessage());
+                        }
+
                         $count++;
                     });
                 } catch (\Exception $e) {

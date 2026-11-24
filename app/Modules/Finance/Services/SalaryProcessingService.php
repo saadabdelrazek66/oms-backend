@@ -293,6 +293,7 @@ class SalaryProcessingService
         // إعداد نص رسالة الواتساب الرسمية الاحترافية
         $whatsAppMessage = $this->buildWhatsAppMessage([
             'employee_name' => $employeeName,
+            'salary_month' => $monthLabel,
             'salary_month_label' => $monthLabel,
             'transaction_number' => $transaction->transaction_number,
             'amount' => number_format((float) $amount, 2),
@@ -304,7 +305,9 @@ class SalaryProcessingService
             'transaction_date' => date('Y-m-d', strtotime($transaction->transaction_date)),
         ]);
 
-        $whatsAppUrl = $cleanPhone ? "https://wa.me/{$cleanPhone}?text=" . rawurlencode($whatsAppMessage) : null;
+        $whatsAppUrl = (!empty($whatsAppMessage) && $cleanPhone)
+            ? "https://wa.me/{$cleanPhone}?text=" . rawurlencode($whatsAppMessage)
+            : null;
 
         return [
             'voucher_number' => $transaction->transaction_number,
@@ -389,14 +392,57 @@ class SalaryProcessingService
         if (empty($phone)) return null;
         $clean = preg_replace('/[^\d]/', '', $phone);
         if (empty($clean)) return null;
+
+        if (str_starts_with($clean, '00')) {
+            $clean = substr($clean, 2);
+        }
         if (str_starts_with($clean, '01') && strlen($clean) === 11) {
             $clean = '2' . $clean;
+        } elseif (str_starts_with($clean, '1') && strlen($clean) === 10) {
+            $clean = '20' . $clean;
+        } elseif (str_starts_with($clean, '05') && strlen($clean) === 10) {
+            $clean = '966' . substr($clean, 1);
+        } elseif (str_starts_with($clean, '0')) {
+            $clean = ltrim($clean, '0');
         }
+
         return $clean;
     }
 
     private function buildWhatsAppMessage(array $data): string
     {
+        $tplService = app(\App\Services\NotificationTemplateService::class);
+        $tplKey = 'salary_payslip';
+
+        if (!$tplService->isEnabled($tplKey)) {
+            return '';
+        }
+
+        $templateData = [
+            'employee_name' => $data['employee_name'] ?? 'الموظف',
+            'user_name' => $data['employee_name'] ?? 'الموظف',
+            'assignee_name' => $data['employee_name'] ?? 'الموظف',
+            'salary_month' => $data['salary_month_label'] ?? ($data['salary_month'] ?? ''),
+            'salary_month_label' => $data['salary_month_label'] ?? '',
+            'month' => $data['salary_month_label'] ?? '',
+            'amount' => $data['amount'] ?? '0.00',
+            'currency' => $data['currency'] ?? 'EGP',
+            'amount_in_words' => $data['amount_in_words'] ?? '',
+            'transaction_number' => $data['transaction_number'] ?? '',
+            'voucher_number' => $data['transaction_number'] ?? '',
+            'payment_method' => $data['payment_method'] ?? 'تحويل مالي',
+            'account_name' => $data['account_name'] ?? 'الخزينة',
+            'transaction_date' => $data['transaction_date'] ?? date('Y-m-d'),
+            'reference_number' => $data['reference_number'] ?? '',
+            'company_name' => 'شركة أكتوميديا للحلول الرقمية والتسويق',
+        ];
+
+        $rendered = $tplService->render($tplKey, $templateData, true);
+
+        if (!empty($rendered)) {
+            return $rendered;
+        }
+
         $msg = "السلام عليكم ورحمة الله وبركاته، أستاذ {$data['employee_name']} 🌸\n\n";
         $msg .= "نحيطكم علماً بأنه تم بنجاح صرف راتب شهر ({$data['salary_month_label']}) الخاص بكم في شركة أكتوميديا.\n\n";
         $msg .= "📄 تفاصيل سند الصرف المعتمد:\n";

@@ -12,10 +12,14 @@ use App\Enums\DriveLinkType;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Notification; // تمت الإضافة
 use App\Modules\Notifications\Notifications\SystemNotification; // تمت الإضافة
+use App\Services\NotificationTemplateService;
 
 class ContentPlanController extends Controller
 {
-    public function __construct(private ContentPlanService $service) {}
+    public function __construct(
+        private ContentPlanService $service,
+        private NotificationTemplateService $templateService
+    ) {}
 
     public function index(Request $request)
     {
@@ -23,7 +27,7 @@ class ContentPlanController extends Controller
 
         $query = ContentPlan::with([
             'users:id,name,phone,role,job_title',
-            'client:id,name,phones,logo',
+            'client:id,name,phones,group_links,logo',
             'client.driveLinks:id,client_id,title,url',
             'client.contacts:id,client_id,contact_name,contact_method,contact_details',
             'reviewHistories:id,content_plan_id,reviewer_id,action,notes,created_at',
@@ -137,7 +141,7 @@ class ContentPlanController extends Controller
 
         $content_plan->load([
             'users:id,name,phone,role,job_title',
-            'client:id,name,phones,logo',
+            'client:id,name,phones,group_links,logo',
             'client.driveLinks:id,client_id,title,url',
             'client.contacts:id,client_id,contact_name,contact_method,contact_details',
             'items:id,content_plan_id,plan_item_estimate_id,item_name,quantity,hours_per_unit,total_hours'
@@ -201,9 +205,19 @@ class ContentPlanController extends Controller
         $plan = $this->service->createPlan($request->validated());
         $plan->load(['client', 'users', 'items']);
 
+        $title = $this->templateService->renderTitle('plan_assigned', [
+            'client_name' => $plan->client?->name ?? '',
+            'plan_name' => $plan->name ?? '',
+        ]) ?? 'إسناد خطة عمل جديدة 🆕';
+
+        $body = $this->templateService->render('plan_assigned', [
+            'client_name' => $plan->client?->name ?? '',
+            'plan_name' => $plan->name ?? '',
+        ], false) ?? "تم تعيينك للعمل على خطة المحتوى الخاصة بالعميل {$plan->client->name}.";
+
         Notification::send($plan->users, new SystemNotification([
-            'title' => 'إسناد خطة عمل جديدة 🆕',
-            'body' => "تم تعيينك للعمل على خطة المحتوى الخاصة بالعميل {$plan->client->name}.",
+            'title' => $title,
+            'body' => $body,
             'url' => "/plan-board/{$plan->id}",
             'icon' => 'document-add'
         ]));
@@ -257,10 +271,22 @@ class ContentPlanController extends Controller
         $plan = $this->service->submitForReview($content_plan, $request->user()->id, $validated['link'], $request->input('notes'));
         $plan->load('client');
 
+        $title = $this->templateService->renderTitle('plan_review_needed', [
+            'client_name' => $plan->client?->name ?? '',
+            'plan_name' => $plan->name ?? '',
+            'submitter_name' => $request->user()->name,
+        ]) ?? 'خطة بانتظار المراجعة ⏳';
+
+        $body = $this->templateService->render('plan_review_needed', [
+            'client_name' => $plan->client?->name ?? '',
+            'plan_name' => $plan->name ?? '',
+            'submitter_name' => $request->user()->name,
+        ], false) ?? "قام {$request->user()->name} بتسليم خطة العميل {$plan->client->name} للمراجعة الداخلية.";
+
         $managers = User::where('role', 'manager')->get();
         Notification::send($managers, new SystemNotification([
-            'title' => 'خطة بانتظار المراجعة ⏳',
-            'body' => "قام {$request->user()->name} بتسليم خطة العميل {$plan->client->name} للمراجعة الداخلية.",
+            'title' => $title,
+            'body' => $body,
             'url' => "/content-plans?plan_id={$plan->id}",
             'icon' => 'clock'
         ]));
@@ -287,10 +313,22 @@ class ContentPlanController extends Controller
         $plan = $this->service->submitFinalDelivery($content_plan, $validated['link'], $request->input('notes'));
         $plan->load('client');
 
+        $title = $this->templateService->renderTitle('client_final_delivery', [
+            'client_name' => $plan->client?->name ?? '',
+            'plan_name' => $plan->name ?? '',
+            'drive_link' => $validated['link'],
+        ]) ?? 'تسليم نهائي مكتمل 🚀';
+
+        $body = $this->templateService->render('client_final_delivery', [
+            'client_name' => $plan->client?->name ?? '',
+            'plan_name' => $plan->name ?? '',
+            'drive_link' => $validated['link'],
+        ], false) ?? "تم التسليم النهائي لخطة العميل {$plan->client->name} للعميل بنجاح.";
+
         $managers = User::where('role', 'manager')->get();
         Notification::send($managers, new SystemNotification([
-            'title' => 'تسليم نهائي مكتمل 🚀',
-            'body' => "تم التسليم النهائي لخطة العميل {$plan->client->name} للعميل بنجاح.",
+            'title' => $title,
+            'body' => $body,
             'url' => "/content-plans?plan_id={$plan->id}",
             'icon' => 'rocket'
         ]));
@@ -309,9 +347,21 @@ class ContentPlanController extends Controller
         $plan = $this->service->approvePlan($content_plan, $request->user()->id);
         $plan->load(['client', 'users']);
 
+        $title = $this->templateService->renderTitle('plan_approved_internal', [
+            'client_name' => $plan->client?->name ?? '',
+            'plan_name' => $plan->name ?? '',
+            'manager_name' => $request->user()->name,
+        ]) ?? 'تم اعتماد الخطة بنجاح ✅';
+
+        $body = $this->templateService->render('plan_approved_internal', [
+            'client_name' => $plan->client?->name ?? '',
+            'plan_name' => $plan->name ?? '',
+            'manager_name' => $request->user()->name,
+        ], false) ?? "تم اعتماد خطة العميل {$plan->client->name} وهي الآن جاهزة للتسليم النهائي.";
+
         Notification::send($plan->users, new SystemNotification([
-            'title' => 'تم اعتماد الخطة بنجاح ✅',
-            'body' => "تم اعتماد خطة العميل {$plan->client->name} وهي الآن جاهزة للتسليم النهائي.",
+            'title' => $title,
+            'body' => $body,
             'url' => "/plan-board/{$plan->id}",
             'icon' => 'check-circle'
         ]));
@@ -331,9 +381,23 @@ class ContentPlanController extends Controller
         $plan = $this->service->rejectPlan($content_plan, $request->user()->id, $request->notes);
         $plan->load(['client', 'users']);
 
+        $title = $this->templateService->renderTitle('plan_rejected', [
+            'client_name' => $plan->client?->name ?? '',
+            'plan_name' => $plan->name ?? '',
+            'manager_name' => $request->user()->name,
+            'rejection_reason' => $request->notes,
+        ]) ?? 'تعديلات مطلوبة على الخطة ⚠️';
+
+        $body = $this->templateService->render('plan_rejected', [
+            'client_name' => $plan->client?->name ?? '',
+            'plan_name' => $plan->name ?? '',
+            'manager_name' => $request->user()->name,
+            'rejection_reason' => $request->notes,
+        ], false) ?? "قام المدير بإضافة ملاحظات على خطة العميل {$plan->client->name}، يرجى تعديلها.";
+
         Notification::send($plan->users, new SystemNotification([
-            'title' => 'تعديلات مطلوبة على الخطة ⚠️',
-            'body' => "قام المدير بإضافة ملاحظات على خطة العميل {$plan->client->name}، يرجى تعديلها.",
+            'title' => $title,
+            'body' => $body,
             'url' => "/plan-board/{$plan->id}",
             'icon' => 'exclamation-circle'
         ]));
@@ -494,10 +558,20 @@ class ContentPlanController extends Controller
             $contentPlan->save();
             $message = 'تم تسجيل اعتماد العميل بنجاح وتم فتح مرحلة التسليم النهائي ✅';
 
+            $title = $this->templateService->renderTitle('client_plan_approved', [
+                'client_name' => $contentPlan->client?->name ?? '',
+                'plan_name' => $contentPlan->name ?? '',
+            ]) ?? 'اعتماد العميل للخطة ✅';
+
+            $body = $this->templateService->render('client_plan_approved', [
+                'client_name' => $contentPlan->client?->name ?? '',
+                'plan_name' => $contentPlan->name ?? '',
+            ], false) ?? "تم اعتماد خطة العميل ({$contentPlan->client->name}) بنجاح. أصبحت مرحلة التسليم النهائي متاحة الآن.";
+
             // إشعار أعضاء فريق العمل
             Notification::send($contentPlan->users, new SystemNotification([
-                'title' => 'اعتماد العميل للخطة ✅',
-                'body' => "تم اعتماد خطة العميل ({$contentPlan->client->name}) بنجاح. أصبحت مرحلة التسليم النهائي متاحة الآن.",
+                'title' => $title,
+                'body' => $body,
                 'url' => "/content-plans?plan_id={$contentPlan->id}",
                 'icon' => 'check-circle'
             ]));

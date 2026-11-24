@@ -412,6 +412,7 @@ class ManagerDashboardController extends Controller
             return [
                 'id' => $user->id,
                 'name' => $user->name,
+                'phone' => $user->phone,
                 'health_status' => $health_status,
                 'overdue_rate' => $overdueRate,
 

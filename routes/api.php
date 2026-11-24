@@ -6,6 +6,7 @@ use App\Http\Controllers\Api\ContentPlanController;
 use App\Http\Controllers\Api\DepartmentController;
 use App\Http\Controllers\Api\PlanPostController;
 use App\Http\Controllers\Api\UserController;
+use App\Http\Controllers\Api\NotificationTemplateController;
 use App\Http\Controllers\Api\PermissionController;
 use App\Http\Controllers\Api\SystemSettingController;
 use App\Modules\QuickTasks\Controllers\QuickTaskController;
@@ -24,6 +25,10 @@ Route::get('/settings/public', [SystemSettingController::class, 'publicSettings'
 
 Route::middleware(['auth:sanctum'])->group(function () {
     Route::post('/logout', [AuthController::class, 'logout']);
+
+    // قوالب الرسائل النشطة ومعالجتها لواجهات المستخدم
+    Route::get('/notification-templates/active', [NotificationTemplateController::class, 'active']);
+    Route::post('/notification-templates/render', [NotificationTemplateController::class, 'renderTemplate']);
 
     Route::get('/content-plans/{plan}/posts', [PlanPostController::class, 'index']);
     Route::post('/content-plans/{plan}/posts', [PlanPostController::class, 'store']);
@@ -82,6 +87,15 @@ Route::middleware(['auth:sanctum'])->group(function () {
         Route::put('/plan-item-estimates/bulk-update', [\App\Http\Controllers\Api\PlanItemEstimateController::class, 'bulkUpdate']);
         Route::put('/plan-item-estimates/{estimate}', [\App\Http\Controllers\Api\PlanItemEstimateController::class, 'updateItem']);
         Route::delete('/plan-item-estimates/{estimate}', [\App\Http\Controllers\Api\PlanItemEstimateController::class, 'destroyItem']);
+
+        // قوالب إشعارات الواتساب والسيستم
+        Route::prefix('notification-templates')->group(function () {
+            Route::get('/', [NotificationTemplateController::class, 'index']);
+            Route::post('/preview', [NotificationTemplateController::class, 'preview']);
+            Route::get('/{key}', [NotificationTemplateController::class, 'show']);
+            Route::put('/{key}', [NotificationTemplateController::class, 'update']);
+            Route::post('/{key}/reset', [NotificationTemplateController::class, 'reset']);
+        });
     });
 
 
