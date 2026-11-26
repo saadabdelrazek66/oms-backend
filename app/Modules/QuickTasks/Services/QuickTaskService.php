@@ -127,9 +127,26 @@ class QuickTaskService
             'status_changed_to' => $data['status_changed_to'],
         ]);
 
+        $wasCompleted = $task->status === 'completed';
+        $wasUrgent = (bool) $task->is_urgent;
+
         $task->update([
             'status' => $data['status_changed_to']
         ]);
+
+        // 🧹 تنظيف الساعات المرحلة عند إكمال المهمة + إرجاع المهام المتأثرة بطوارئها
+        if (!$wasCompleted && $data['status_changed_to'] === 'completed') {
+            try {
+                $workloadService = app(\App\Services\WorkloadCascadingService::class);
+                $workloadService->cleanupCompletedTaskShiftState('quick_task', $task->id);
+                if ($wasUrgent && $task->assigned_to) {
+                    $taskTitle = "مهمة سريعة: " . ($task->title ?? '');
+                    $workloadService->autoRollbackWorkload((int) $task->assigned_to, $task, $taskTitle, 'quick_task');
+                }
+            } catch (\Throwable $e) {
+                Log::error("Error in workload cleanup on reviewTask for quick task {$task->id}: " . $e->getMessage());
+            }
+        }
 
         // 🔔 إشعار داخلي: نتيجة المراجعة (اعتماد أو طلب تعديل) للموظف المنفذ
         try {
@@ -269,6 +286,10 @@ class QuickTaskService
     {
         $oldAssigneeId = (int)$task->assigned_to;
         $newAssigneeId = isset($data['assigned_to']) ? (int)$data['assigned_to'] : $oldAssigneeId;
+        $wasUrgent = (bool)$task->is_urgent;
+        $wasCompleted = $task->status === 'completed';
+        $oldDeadlineStr = $task->deadline ? $task->deadline->format('Y-m-d H:i:s') : null;
+        $oldHours = (float)($task->estimated_hours ?? 1.0);
         $authUserId = auth()->id();
         $updaterName = auth()->user() ? auth()->user()->name : 'الإدارة';
 
@@ -304,6 +325,17 @@ class QuickTaskService
             'deadline' => $data['deadline'] ?? $task->deadline,
         ];
 
+        $newDeadlineStr = !empty($updateFields['deadline'])
+            ? \Carbon\Carbon::parse($updateFields['deadline'])->format('Y-m-d H:i:s')
+            : null;
+        $deadlineChanged = array_key_exists('deadline', $data) && !empty($data['deadline']) && ($oldDeadlineStr !== $newDeadlineStr);
+
+        if ($deadlineChanged) {
+            $updateFields['is_displaced'] = false;
+            $updateFields['original_deadline'] = null;
+            $updateFields['displaced_reason'] = null;
+        }
+
         if (array_key_exists('estimated_hours', $data)) {
             $updateFields['estimated_hours'] = (float)$data['estimated_hours'];
         }
@@ -315,6 +347,52 @@ class QuickTaskService
         }
 
         $task->update($updateFields);
+
+        // 🔄 مزامنة تخصيصات الساعات والترحيل التلقائي للطوارئ
+        $workloadService = app(\App\Services\WorkloadCascadingService::class);
+        $assigneeChanged = ($oldAssigneeId !== $newAssigneeId);
+        $hoursChanged = array_key_exists('estimated_hours', $updateFields) && ((float)$updateFields['estimated_hours'] !== $oldHours);
+        $isUrgentNow = (bool)$task->is_urgent;
+
+        if ($deadlineChanged) {
+            $workloadService->clearAllAllocations('quick_task', $task->id);
+        }
+        if ($assigneeChanged && $oldAssigneeId > 0) {
+            $workloadService->clearAllAllocations('quick_task', $task->id, $oldAssigneeId);
+            if ($task->is_displaced && !$deadlineChanged) {
+                $task->is_displaced = false;
+                $task->displaced_reason = null;
+                $task->saveQuietly();
+            }
+        }
+        if ($hoursChanged && $newAssigneeId > 0) {
+            $workloadService->reconcileEstimatedHours('quick_task', $task->id, $newAssigneeId, $workloadService->getQuickTaskEstimatedHours($task));
+        }
+
+        $taskTitle = "مهمة سريعة: " . ($task->title ?? '');
+        try {
+            if (!$wasUrgent && $isUrgentNow && !$wasCompleted) {
+                if ($newAssigneeId > 0 && $task->deadline) {
+                    $workloadService->autoCascadeWorkload($newAssigneeId, \Carbon\Carbon::parse($task->deadline), $task, $taskTitle, 'quick_task');
+                }
+            } elseif ($wasUrgent && !$isUrgentNow) {
+                $userToRollback = $newAssigneeId ?: $oldAssigneeId;
+                if ($userToRollback > 0) {
+                    $workloadService->autoRollbackWorkload($userToRollback, $task, $taskTitle, 'quick_task');
+                }
+            } elseif ($wasUrgent && $isUrgentNow && !$wasCompleted && ($assigneeChanged || $deadlineChanged)) {
+                if ($assigneeChanged && $oldAssigneeId > 0) {
+                    $workloadService->autoRollbackWorkload($oldAssigneeId, $task, $taskTitle, 'quick_task');
+                } elseif ($deadlineChanged && $newAssigneeId > 0) {
+                    $workloadService->autoRollbackWorkload($newAssigneeId, $task, $taskTitle, 'quick_task');
+                }
+                if ($newAssigneeId > 0 && $task->deadline) {
+                    $workloadService->autoCascadeWorkload($newAssigneeId, \Carbon\Carbon::parse($task->deadline), $task, $taskTitle, 'quick_task');
+                }
+            }
+        } catch (\Throwable $e) {
+            Log::error("Error in workload update sync for quick task {$task->id}: " . $e->getMessage());
+        }
 
         // 🔔 إشعار داخلي: عند تعديل المهمة أو إعادة إسنادها لموظف آخر
         try {
@@ -352,8 +430,12 @@ class QuickTaskService
     {
         $taskTitle = $task->title;
         $assigneeId = $task->assigned_to;
+        $wasUrgent = (bool)$task->is_urgent;
         $authUserId = auth()->id();
         $deleterName = auth()->user() ? auth()->user()->name : 'الإدارة';
+
+        $workloadService = app(\App\Services\WorkloadCascadingService::class);
+        $workloadService->clearAllAllocations('quick_task', $task->id);
 
         if ($task->voice_record_path && File::exists(public_path($task->voice_record_path))) {
             File::delete(public_path($task->voice_record_path));
@@ -373,6 +455,15 @@ class QuickTaskService
         }
 
         $deleted = $task->delete();
+
+        // ↩️ إذا كانت المهمة المحذوفة عاجلة، نُرجع المهام المرحّلة بسببها
+        if ($wasUrgent && $assigneeId) {
+            try {
+                $workloadService->autoRollbackWorkload((int)$assigneeId, $task, "مهمة سريعة: " . ($taskTitle ?? ''), 'quick_task');
+            } catch (\Throwable $e) {
+                Log::error("Error in autoRollbackWorkload on delete quick task {$task->id}: " . $e->getMessage());
+            }
+        }
 
         // 🔔 إشعار داخلي: إلغاء / حذف المهمة للموظف المكلف
         try {

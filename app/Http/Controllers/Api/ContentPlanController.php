@@ -25,7 +25,7 @@ class ContentPlanController extends Controller
     {
         $user = $request->user();
 
-        $query = ContentPlan::with([
+        $query = ContentPlan::active()->with([
             'users:id,name,phone,role,job_title',
             'client:id,name,phones,group_links,logo',
             'client.driveLinks:id,client_id,title,url',
@@ -161,13 +161,65 @@ class ContentPlanController extends Controller
         ]);
     }
 
+    /**
+     * Lightweight endpoint for plan dropdown filters.
+     */
+    public function options(Request $request)
+    {
+        $user = $request->user();
+        $userRole = is_object($user->role) ? ($user->role->value ?? '') : (string)($user->role ?? '');
+        $isManager = in_array($userRole, ['manager', 'admin']) || ($user->job_title === 'Account Manager');
+
+        $query = ContentPlan::active()
+            ->select(['id', 'name', 'client_id', 'plan_type', 'start_date', 'end_date', 'client_approved_at'])
+            ->with(['client:id,name']);
+
+        if (!$isManager && $userRole === 'employee') {
+            $query->where(function ($q) use ($user) {
+                $q->whereHas('users', fn ($uq) => $uq->where('users.id', $user->id))
+                    ->orWhereHas('posts', function ($pq) use ($user) {
+                        $pq->where('designer_id', $user->id)
+                            ->orWhereJsonContains('reviewer_ids', $user->id)
+                            ->orWhereJsonContains('reviewer_ids', (string) $user->id);
+                    });
+            });
+        }
+
+        $plans = $query->orderBy('id', 'desc')->get()->each(function ($plan) {
+            $plan->makeHidden(['is_client_approved', 'client_approved_at']);
+            $plan->client?->makeHidden('logo_url');
+        });
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $plans,
+        ]);
+    }
+
     public function boardPlans(Request $request)
     {
         $user = $request->user();
         $userRole = is_object($user->role) ? ($user->role->value ?? '') : (string)($user->role ?? '');
         $isManager = in_array($userRole, ['manager', 'admin']) || ($user->job_title === 'Account Manager');
 
-        $query = ContentPlan::with(['client', 'items']);
+        $query = ContentPlan::active()
+            ->select([
+                'id',
+                'name',
+                'client_id',
+                'plan_type',
+                'status',
+                'requires_review',
+                'start_date',
+                'end_date',
+                'total_estimated_hours',
+                'actual_review_date',
+                'client_approved_at',
+            ])
+            ->with([
+                'client:id,name,logo',
+                'items:id,content_plan_id,item_name,quantity,total_hours',
+            ]);
 
         if (!$isManager) {
             $query->where(function ($q) {
@@ -193,6 +245,7 @@ class ContentPlanController extends Controller
         }
 
         $plans = $query->orderBy('id', 'desc')->paginate(8);
+        $plans->getCollection()->each->makeHidden(['client_approved_at', 'is_client_approved']);
 
         return response()->json($plans);
     }
@@ -203,7 +256,11 @@ class ContentPlanController extends Controller
     public function store(ContentPlanRequest $request)
     {
         $plan = $this->service->createPlan($request->validated());
-        $plan->load(['client', 'users', 'items']);
+        $plan->load([
+            'client:id,name,phones,group_links,logo',
+            'users:id,name,phone,role,job_title',
+            'items:id,content_plan_id,plan_item_estimate_id,item_name,quantity,hours_per_unit,total_hours',
+        ]);
 
         $title = $this->templateService->renderTitle('plan_assigned', [
             'client_name' => $plan->client?->name ?? '',
@@ -234,7 +291,10 @@ class ContentPlanController extends Controller
     public function update(ContentPlanRequest $request, ContentPlan $content_plan)
     {
         $plan = $this->service->updatePlan($content_plan, $request->validated());
-        $plan->load(['client', 'users']);
+        $plan->load([
+            'client:id,name,phones,group_links,logo',
+            'users:id,name,phone,role,job_title',
+        ]);
 
         Notification::send($plan->users, new SystemNotification([
             'title' => 'تحديث في تفاصيل الخطة 🔄',

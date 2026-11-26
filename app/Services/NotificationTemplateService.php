@@ -110,6 +110,12 @@ class NotificationTemplateService
                 'icon' => '🛡️',
                 'description' => 'ملخصات التأخير اليومية والتحذيرات الرقابية الخاصة بالمدير',
             ],
+            'subscriptions' => [
+                'key' => 'subscriptions',
+                'label' => 'الاشتراكات والتجديدات',
+                'icon' => '💳',
+                'description' => 'تنبيهات اقتراب انتهاء الدومينات والاستضافة والاشتراكات قبل توقف الخدمة',
+            ],
         ];
     }
 

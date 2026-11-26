@@ -13,6 +13,29 @@ class ClientController extends Controller
 {
     public function __construct(private ClientService $service) {}
 
+    /**
+     * Lightweight endpoint for client dropdown selects.
+     */
+    public function options(Request $request)
+    {
+        $columns = ['id', 'name'];
+        if ($request->boolean('with_group_links')) {
+            $columns[] = 'group_links';
+        }
+
+        $clients = Client::query()
+            ->select($columns)
+            ->orderBy('name')
+            ->get()
+            ->each
+            ->makeHidden('logo_url');
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $clients,
+        ]);
+    }
+
     // عرض كل العملاء مع جهات الاتصال وروابط درايف الخاصة بهم
     public function index(Request $request)
     {

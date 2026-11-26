@@ -18,11 +18,33 @@ class TaskController extends Controller
     {
         $user = auth()->user();
 
-        if ($user->role->value !== 'manager' && !$project->users->contains($user->id)) {
+        if ($user->role->value !== 'manager' && !$project->users()->where('users.id', $user->id)->exists()) {
             return response()->json(['message' => 'غير مصرح لك برؤية مهام هذا المشروع'], 403);
         }
 
-        $tasks = $project->tasks()->with(['assignee', 'creator'])->orderBy('created_at', 'desc')->get();
+        $tasks = $project->tasks()->with(['assignee:id,name', 'creator:id,name'])->orderBy('created_at', 'desc')->get();
+
+        $taskIds = $tasks->pluck('id')->all();
+        $todayStr = Carbon::today()->toDateString();
+        $allocsByTask = !empty($taskIds)
+            ? \App\Models\TaskWorkloadAllocation::where('allocatable_type', 'task')
+                ->whereIn('allocatable_id', $taskIds)
+                ->get(['id', 'allocatable_id', 'user_id', 'work_date', 'allocated_hours'])
+                ->groupBy('allocatable_id')
+            : collect();
+
+        $tasks->each(function ($task) use ($allocsByTask, $todayStr) {
+            $taskAllocs = $allocsByTask->get($task->id, collect())
+                ->where('user_id', (int) ($task->assigned_to ?? 0));
+            $futureHours = ($task->status === 'completed')
+                ? 0.0
+                : (float) $taskAllocs
+                    ->filter(fn ($a) => $a->work_date && Carbon::parse($a->work_date)->toDateString() > $todayStr)
+                    ->sum('allocated_hours');
+            $task->shifted_hours_to_future = round($futureHours, 2);
+            $task->is_partially_shifted = $futureHours > 0;
+        });
+
         return response()->json(['data' => $tasks]);
     }
 
@@ -81,13 +103,17 @@ class TaskController extends Controller
         }
 
         $task = Task::create($validated);
-        $task->load(['assignee', 'creator', 'project.users']);
+        $task->load(['assignee:id,name,phone', 'creator:id,name', 'project:id,name', 'project.users:id,name,phone,role']);
 
+        $displacedItems = [];
+        $cascadeWarning = null;
         if ($task->is_urgent && $task->assigned_to && $task->due_date) {
             try {
                 $urgentDate = \Carbon\Carbon::parse($task->due_date);
                 $taskTitle = $task->title ?? "مهمة مشروع #{$task->id}";
-                app(\App\Services\WorkloadCascadingService::class)->autoCascadeWorkload((int) $task->assigned_to, $urgentDate, $task, $taskTitle);
+                $cascadeResult = app(\App\Services\WorkloadCascadingService::class)->autoCascadeWorkload((int) $task->assigned_to, $urgentDate, $task, $taskTitle);
+                $displacedItems = $cascadeResult['displaced_items'] ?? [];
+                $cascadeWarning = $cascadeResult['warning'] ?? null;
             } catch (\Throwable $e) {
                 \Illuminate\Support\Facades\Log::error("Error in autoCascadeWorkload for task {$task->id}: " . $e->getMessage());
             }
@@ -141,7 +167,9 @@ class TaskController extends Controller
 
         return response()->json([
             'message' => 'تم إنشاء المهمة بنجاح',
-            'data' => $task,
+            'data' => $this->prepareTaskResponse($task),
+            'displaced_items' => $displacedItems,
+            'cascade_warning' => $cascadeWarning,
             'whatsapp_link' => $whatsappLink,
         ], 201);
     }
@@ -163,7 +191,8 @@ class TaskController extends Controller
         }
 
         // 🛡️ إذا قام المستخدم بتعديل موعد الاستحقاق يدوياً، تلغى صفة الترحيل حتى لا يُلغى تعديله لاحقاً
-        if ($request->has('due_date') && !$request->has('is_displaced')) {
+        $manualDueDateUpdated = $request->has('due_date') && !$request->has('is_displaced');
+        if ($manualDueDateUpdated) {
             $validated['is_displaced'] = false;
             $validated['original_due_date'] = null;
             $validated['displaced_reason'] = null;
@@ -172,6 +201,7 @@ class TaskController extends Controller
         $wasUrgent = (bool) $task->getOriginal('is_urgent');
         $wasCompleted = $task->getOriginal('status') === 'completed';
         $oldAssignedTo = $task->getOriginal('assigned_to');
+        $oldDueDate = $task->getOriginal('due_date');
 
         // استنتاج تكلفة المهمة تلقائياً لموظفي نظام التاسك عند تغيير المسؤول إن لم تكن محددة
         $targetAssignee = $validated['assigned_to'] ?? $task->assigned_to;
@@ -185,36 +215,96 @@ class TaskController extends Controller
             }
         }
 
-        $task->update($validated);
+        $task->fill($validated);
+        $hoursChanged = $task->isDirty('estimated_hours');
+        $task->save();
 
         $isUrgentNow = (bool) $task->is_urgent;
         $isCompletedNow = $task->status === 'completed';
         $newAssignedTo = $task->assigned_to;
+        $assigneeChanged = ($oldAssignedTo != $newAssignedTo);
+        $dueDateChanged = ($oldDueDate != $task->due_date);
         $taskTitle = $task->title ?? "مهمة مشروع #{$task->id}";
 
-        // تفعيل الطوارئ لمهمة جديدة أو غير عاجلة
+        $workloadService = app(\App\Services\WorkloadCascadingService::class);
+
+        if ($manualDueDateUpdated) {
+            $workloadService->clearAllAllocations('task', $task->id);
+        }
+        if ($assigneeChanged && $oldAssignedTo) {
+            $workloadService->clearAllAllocations('task', $task->id, (int) $oldAssignedTo);
+            if ($task->is_displaced && !$manualDueDateUpdated) {
+                $task->is_displaced = false;
+                $task->displaced_reason = null;
+                $task->saveQuietly();
+            }
+        }
+        if ($hoursChanged && $newAssignedTo) {
+            $workloadService->reconcileEstimatedHours('task', $task->id, (int) $newAssignedTo, $workloadService->getTaskEstimatedHours($task));
+        }
+        if ($isCompletedNow) {
+            $workloadService->cleanupCompletedTaskShiftState('task', $task->id);
+        }
+
+        $displacedItems = [];
+        $rolledBackItems = [];
+        $cascadeWarning = null;
+
+        // أ) تفعيل الطوارئ لمهمة غير عاجلة سابقاً
         if (!$wasUrgent && $isUrgentNow && !$isCompletedNow) {
             if ($newAssignedTo && $task->due_date) {
                 try {
                     $urgentDate = \Carbon\Carbon::parse($task->due_date);
-                    app(\App\Services\WorkloadCascadingService::class)->autoCascadeWorkload((int) $newAssignedTo, $urgentDate, $task, $taskTitle);
+                    $cascadeResult = $workloadService->autoCascadeWorkload((int) $newAssignedTo, $urgentDate, $task, $taskTitle);
+                    $displacedItems = $cascadeResult['displaced_items'] ?? [];
+                    $cascadeWarning = $cascadeResult['warning'] ?? null;
                 } catch (\Throwable $e) {
                     \Illuminate\Support\Facades\Log::error("Error in autoCascadeWorkload for task {$task->id}: " . $e->getMessage());
                 }
             }
         }
-        // إلغاء صفة العاجل أو إكمال المهمة العاجلة بنجاح
+        // ب) إلغاء صفة العاجل أو إكمال المهمة العاجلة بنجاح
         elseif (($wasUrgent && !$isUrgentNow) || ($isUrgentNow && !$wasCompleted && $isCompletedNow)) {
             $userToRollback = $newAssignedTo ?: $oldAssignedTo;
             if ($userToRollback) {
                 try {
-                    app(\App\Services\WorkloadCascadingService::class)->autoRollbackWorkload((int) $userToRollback, $task, $taskTitle);
+                    $rollbackResult = $workloadService->autoRollbackWorkload((int) $userToRollback, $task, $taskTitle);
+                    $rolledBackItems = $rollbackResult['rolled_back_items'] ?? [];
                 } catch (\Throwable $e) {
                     \Illuminate\Support\Facades\Log::error("Error in autoRollbackWorkload for task {$task->id}: " . $e->getMessage());
                 }
             }
         }
-        $task->load(['assignee', 'creator', 'project.users']);
+        // جـ) مهمة عاجلة بالفعل وتغير المسؤول أو تاريخ الاستحقاق
+        elseif ($wasUrgent && $isUrgentNow && !$isCompletedNow && ($assigneeChanged || $dueDateChanged)) {
+            if ($assigneeChanged && $oldAssignedTo) {
+                try {
+                    $rollbackResult = $workloadService->autoRollbackWorkload((int) $oldAssignedTo, $task, $taskTitle);
+                    $rolledBackItems = array_merge($rolledBackItems, $rollbackResult['rolled_back_items'] ?? []);
+                } catch (\Throwable $e) {
+                    \Illuminate\Support\Facades\Log::error("Error in autoRollbackWorkload on assignee change for task {$task->id}: " . $e->getMessage());
+                }
+            } elseif ($dueDateChanged && $newAssignedTo) {
+                try {
+                    $rollbackResult = $workloadService->autoRollbackWorkload((int) $newAssignedTo, $task, $taskTitle);
+                    $rolledBackItems = array_merge($rolledBackItems, $rollbackResult['rolled_back_items'] ?? []);
+                } catch (\Throwable $e) {
+                    \Illuminate\Support\Facades\Log::error("Error in autoRollbackWorkload on due_date change for task {$task->id}: " . $e->getMessage());
+                }
+            }
+
+            if ($newAssignedTo && $task->due_date) {
+                try {
+                    $urgentDate = \Carbon\Carbon::parse($task->due_date);
+                    $cascadeResult = $workloadService->autoCascadeWorkload((int) $newAssignedTo, $urgentDate, $task, $taskTitle);
+                    $displacedItems = array_merge($displacedItems, $cascadeResult['displaced_items'] ?? []);
+                    $cascadeWarning = $cascadeResult['warning'] ?? null;
+                } catch (\Throwable $e) {
+                    \Illuminate\Support\Facades\Log::error("Error in autoCascadeWorkload on urgent task update {$task->id}: " . $e->getMessage());
+                }
+            }
+        }
+        $task->load(['assignee:id,name,phone', 'creator:id,name', 'project:id,name', 'project.users:id,name,phone,role']);
 
         $whatsappLink = null;
 
@@ -243,9 +333,22 @@ class TaskController extends Controller
 
         return response()->json([
             'message' => 'تم تحديث المهمة',
-            'data' => $task->load(['assignee', 'creator']),
+            'data' => $this->prepareTaskResponse($task),
+            'displaced_items' => $displacedItems,
+            'cascade_warning' => $cascadeWarning,
+            'rolled_back_items' => $rolledBackItems,
             'whatsapp_link' => $whatsappLink,
         ]);
+    }
+
+    private function prepareTaskResponse(Task $task): Task
+    {
+        $task->unsetRelation('project');
+        if ($task->relationLoaded('assignee') && $task->assignee) {
+            $task->assignee->makeHidden(['phone']);
+        }
+
+        return $task;
     }
 
     private function employeeNotificationLink(Task $task, string $eventTitle): ?string
@@ -359,11 +462,14 @@ class TaskController extends Controller
         $assignedTo = $task->assigned_to;
         $taskTitle = $task->title ?? "مهمة مشروع #{$task->id}";
 
+        $workloadService = app(\App\Services\WorkloadCascadingService::class);
+        $workloadService->clearAllAllocations('task', $task->id);
+
         $task->delete();
 
         if ($isUrgent && $assignedTo) {
             try {
-                app(\App\Services\WorkloadCascadingService::class)->autoRollbackWorkload((int) $assignedTo, $task, $taskTitle);
+                $workloadService->autoRollbackWorkload((int) $assignedTo, $task, $taskTitle);
             } catch (\Throwable $e) {
                 \Illuminate\Support\Facades\Log::error("Error in autoRollbackWorkload on delete for task {$task->id}: " . $e->getMessage());
             }
@@ -377,6 +483,13 @@ class TaskController extends Controller
      */
     public function restoreDueDate(Task $task)
     {
+        $user = auth()->user();
+        if (!$user || (!$user->isManager() && !$user->hasPermission('workload.manage'))) {
+            return response()->json([
+                'message' => 'غير مصرح لك باسترجاع موعد المهمة.',
+            ], 403);
+        }
+
         if (!$task->is_displaced || !$task->original_due_date) {
             return response()->json([
                 'message' => 'هذه المهمة ليست مرحلة أو لا تملك موعداً أصلياً مسجلاً.',
@@ -388,6 +501,8 @@ class TaskController extends Controller
         $task->is_displaced = false;
         $task->displaced_reason = null;
         $task->saveQuietly();
+
+        app(\App\Services\WorkloadCascadingService::class)->clearAllAllocations('task', $task->id);
 
         return response()->json([
             'message' => 'تم استرجاع موعد المهمة الأصلي بنجاح ↩️',

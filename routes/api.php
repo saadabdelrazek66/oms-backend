@@ -9,6 +9,7 @@ use App\Http\Controllers\Api\UserController;
 use App\Http\Controllers\Api\NotificationTemplateController;
 use App\Http\Controllers\Api\PermissionController;
 use App\Http\Controllers\Api\SystemSettingController;
+use App\Modules\Archive\Controllers\ArchiveController;
 use App\Modules\QuickTasks\Controllers\QuickTaskController;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
@@ -16,7 +17,7 @@ use Illuminate\Support\Facades\Route;
 //Test Update
 
 Route::get('/user', function (Request $request) {
-    return $request->user();
+    return $request->user()->append('permission_codes');
 })->middleware('auth:sanctum');
 
 // 🛡️ مستوى المصادقة: 5 طلبات في الدقيقة لمنع التخمين العشوائي للباسورد
@@ -36,6 +37,7 @@ Route::middleware(['auth:sanctum'])->group(function () {
     Route::post('/plan-posts/{post}/review', [PlanPostController::class, 'review']);
 
     Route::get('/departments/list-all', [DepartmentController::class, 'listAll']);
+    Route::get('/users/options', [UserController::class, 'options'])->middleware('permission:users.view,clients.view,clients.create,clients.edit,plans.view,posts.view,projects.view,tasks.view,quick_tasks.view,finance.view,finance.create');
     Route::get('/users', [UserController::class, 'index'])->middleware('permission:users.view,plans.view,posts.view,projects.view,tasks.view,quick_tasks.view');
     Route::get('/users/{user}', [UserController::class, 'show'])->middleware('permission:users.view');
     Route::post('/users', [UserController::class, 'store'])->middleware('permission:users.create');
@@ -61,6 +63,7 @@ Route::middleware(['auth:sanctum'])->group(function () {
     Route::post('/departments', [DepartmentController::class, 'store'])->middleware('permission:departments.manage');
     Route::put('/departments/{department}', [DepartmentController::class, 'update'])->middleware('permission:departments.manage');
     Route::delete('/departments/{department}', [DepartmentController::class, 'destroy'])->middleware('permission:departments.manage');
+    Route::get('/clients/options', [ClientController::class, 'options'])->middleware('permission:clients.view,plans.view,posts.view,finance.view,finance.create');
     Route::get('/clients', [ClientController::class, 'index'])->middleware('permission:clients.view');
     Route::get('/clients/{client}', [ClientController::class, 'show'])->middleware('permission:clients.view');
     Route::post('/clients', [ClientController::class, 'store'])->middleware('permission:clients.create');
@@ -99,6 +102,7 @@ Route::middleware(['auth:sanctum'])->group(function () {
     });
 
 
+    Route::get('/content-plans/options', [ContentPlanController::class, 'options']);
     Route::get('/content-plans', [ContentPlanController::class, 'index'])->middleware('permission:plans.view');
     Route::get('/content-plans/{content_plan}', [ContentPlanController::class, 'show'])->middleware('permission:plans.view');
     Route::get('/plans/boards', [App\Http\Controllers\Api\ContentPlanController::class, 'boardPlans'])->middleware('permission:plans.view,posts.view');
@@ -131,18 +135,18 @@ Route::middleware(['auth:sanctum'])->group(function () {
     Route::post('/plan-posts/{post}/start-execution', [PlanPostController::class, 'startExecution']);
     Route::delete('/plan-posts/{post}', [App\Http\Controllers\Api\PlanPostController::class, 'destroy']);
     Route::post('/plan-posts/{post}/unlock-field', [App\Http\Controllers\Api\PlanPostController::class, 'unlockField']);
-    Route::post('/plan-posts/{post}/restore-deadline', [PlanPostController::class, 'restoreDeadline']);
+    Route::post('/plan-posts/{post}/restore-deadline', [PlanPostController::class, 'restoreDeadline'])->middleware('permission:workload.manage');
 
     Route::get('/user-tasks', [PlanPostController::class, 'getUserTasks']);
 
     // --- محرك سعة العمل والترحيل التلقائي للطوارئ ---
-    Route::get('/workload/today-board', [\App\Http\Controllers\Api\WorkloadController::class, 'getTodayBoard']);
-    Route::get('/workload/daily-capacity', [\App\Http\Controllers\Api\WorkloadController::class, 'getDailyCapacity']);
-    Route::get('/workload/week-capacity', [\App\Http\Controllers\Api\WorkloadController::class, 'getWeekCapacity']);
-    Route::post('/workload/cascade-urgent', [\App\Http\Controllers\Api\WorkloadController::class, 'triggerAutoCascade']);
-    Route::post('/workload/rollback-urgent', [\App\Http\Controllers\Api\WorkloadController::class, 'triggerAutoRollback']);
-    Route::post('/workload/shift-hours', [\App\Http\Controllers\Api\WorkloadController::class, 'shiftHours']);
-    Route::post('/workload/restore-shifted-hours', [\App\Http\Controllers\Api\WorkloadController::class, 'restoreShiftedHours']);
+    Route::get('/workload/today-board', [\App\Http\Controllers\Api\WorkloadController::class, 'getTodayBoard'])->middleware('permission:workload.view');
+    Route::get('/workload/daily-capacity', [\App\Http\Controllers\Api\WorkloadController::class, 'getDailyCapacity'])->middleware('permission:workload.view');
+    Route::get('/workload/week-capacity', [\App\Http\Controllers\Api\WorkloadController::class, 'getWeekCapacity'])->middleware('permission:workload.view');
+    Route::post('/workload/cascade-urgent', [\App\Http\Controllers\Api\WorkloadController::class, 'triggerAutoCascade'])->middleware('permission:workload.manage');
+    Route::post('/workload/rollback-urgent', [\App\Http\Controllers\Api\WorkloadController::class, 'triggerAutoRollback'])->middleware('permission:workload.manage');
+    Route::post('/workload/shift-hours', [\App\Http\Controllers\Api\WorkloadController::class, 'shiftHours'])->middleware('permission:workload.view');
+    Route::post('/workload/restore-shifted-hours', [\App\Http\Controllers\Api\WorkloadController::class, 'restoreShiftedHours'])->middleware('permission:workload.view');
 
     Route::post('/content-plans/{contentPlan}/duplicate', [App\Http\Controllers\Api\ContentPlanController::class, 'duplicate'])->middleware('permission:plans.duplicate');
     Route::patch('/content-plans/{contentPlan}/toggle-recurrence', [ContentPlanController::class, 'toggleRecurrence']);
@@ -160,7 +164,7 @@ Route::middleware(['auth:sanctum'])->group(function () {
     Route::put('/tasks/{task}', [App\Http\Controllers\Api\TaskController::class, 'update'])->middleware('permission:tasks.edit');
     Route::patch('/tasks/{task}', [App\Http\Controllers\Api\TaskController::class, 'update'])->middleware('permission:tasks.edit');
     Route::delete('/tasks/{task}', [App\Http\Controllers\Api\TaskController::class, 'destroy'])->middleware('permission:tasks.delete');
-    Route::post('/tasks/{task}/restore-due-date', [App\Http\Controllers\Api\TaskController::class, 'restoreDueDate']);
+    Route::post('/tasks/{task}/restore-due-date', [App\Http\Controllers\Api\TaskController::class, 'restoreDueDate'])->middleware('permission:workload.manage');
 
     Route::get('/tasks/{task}/comments', [App\Http\Controllers\Api\TaskCommentController::class, 'index']);
     Route::post('/tasks/{task}/comments', [App\Http\Controllers\Api\TaskCommentController::class, 'store']);
@@ -183,6 +187,26 @@ Route::middleware(['auth:sanctum'])->group(function () {
         Route::post('/{category}/restore-all', [\App\Http\Controllers\Api\TrashController::class, 'restoreAll'])->middleware('permission:trash.restore');
         Route::delete('/{category}/{id}/force', [\App\Http\Controllers\Api\TrashController::class, 'forceDelete'])->middleware('permission:trash.force_delete');
         Route::delete('/{category}/empty', [\App\Http\Controllers\Api\TrashController::class, 'emptyTrash'])->middleware('permission:trash.force_delete');
+    });
+
+    // 🗄️ الأرشيف المركزي (Archive Drive)
+    Route::prefix('archive')->group(function () {
+        Route::get('/stats', [ArchiveController::class, 'stats'])->middleware('permission:archive.view');
+        Route::get('/tree', [ArchiveController::class, 'tree'])->middleware('permission:archive.view');
+        Route::get('/browse', [ArchiveController::class, 'browse'])->middleware('permission:archive.view');
+        Route::get('/external-items/{item}/download', [ArchiveController::class, 'downloadExternalItem'])->middleware('permission:archive.view');
+
+        Route::post('/folders', [ArchiveController::class, 'storeFolder'])->middleware('permission:archive.vault');
+        Route::put('/folders/{folder}', [ArchiveController::class, 'updateFolder'])->middleware('permission:archive.vault');
+        Route::delete('/folders/{folder}', [ArchiveController::class, 'destroyFolder'])->middleware('permission:archive.vault');
+
+        Route::post('/external-items', [ArchiveController::class, 'storeExternalItem'])->middleware(['throttle:uploads_limit', 'permission:archive.vault']);
+        Route::delete('/external-items/{item}', [ArchiveController::class, 'destroyExternalItem'])->middleware('permission:archive.vault');
+
+        Route::post('/items/archive', [ArchiveController::class, 'archiveItems'])->middleware('permission:archive.manage');
+        Route::post('/items/restore', [ArchiveController::class, 'restoreItems'])->middleware('permission:archive.manage');
+        Route::post('/items/move', [ArchiveController::class, 'moveItems'])->middleware('permission:archive.manage');
+        Route::post('/run-auto', [ArchiveController::class, 'runAutoArchive'])->middleware('permission:archive.manage');
     });
 });
 

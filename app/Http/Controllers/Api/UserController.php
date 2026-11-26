@@ -12,6 +12,44 @@ use Carbon\Carbon;
 
 class UserController extends Controller
 {
+    /**
+     * Lightweight endpoint for user dropdown selects and assignee pickers.
+     */
+    public function options(Request $request)
+    {
+        $columns = ['id', 'name', 'role', 'job_title', 'phone'];
+        $currentUser = $request->user();
+
+        if (
+            $request->boolean('with_salary') &&
+            $currentUser &&
+            ($currentUser->isManager() || $currentUser->hasAnyPermission(['finance.salaries', 'finance.create', 'users.view']))
+        ) {
+            $columns = array_merge($columns, ['email', 'salary']);
+        }
+
+        if (
+            $request->boolean('with_commission') &&
+            $currentUser &&
+            ($currentUser->isManager() || $currentUser->hasAnyPermission(['clients.create', 'clients.edit', 'clients.view', 'users.view']))
+        ) {
+            $columns = array_merge($columns, ['work_type', 'commission_type', 'commission_rate']);
+        }
+
+        $query = User::query()->select(array_values(array_unique($columns)));
+
+        if ($request->boolean('with_departments')) {
+            $query->with('departments:id,name');
+        }
+
+        $users = $query->orderBy('name')->get();
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $users,
+        ]);
+    }
+
     public function index(Request $request)
     {
         $perPage = min(100, max(5, (int)$request->input('per_page', 15)));

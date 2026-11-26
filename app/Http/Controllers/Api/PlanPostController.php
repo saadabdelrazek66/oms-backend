@@ -35,8 +35,8 @@ class PlanPostController extends Controller
             ->where('task_role', 'responsible')
             ->exists();
 
-        // نبدأ الاستعلام
-        $query = $plan->posts();
+        // نبدأ الاستعلام (استبعاد المنشورات المؤرشفة)
+        $query = $plan->posts()->active();
 
         // 2. تطبيق فلتر الصفوف (اللوجيك الأمني)
         if (!$isManager && !$isResponsible) {
@@ -56,6 +56,25 @@ class PlanPostController extends Controller
         }
 
         $posts = $query->orderBy('target_date', 'asc')->orderBy('id', 'asc')->get();
+
+        $postIds = $posts->pluck('id')->all();
+        $todayStr = \Carbon\Carbon::today()->toDateString();
+        $allocsByPost = !empty($postIds)
+            ? \App\Models\TaskWorkloadAllocation::where('allocatable_type', 'plan_post')
+                ->whereIn('allocatable_id', $postIds)
+                ->get(['id', 'allocatable_id', 'user_id', 'work_date', 'allocated_hours'])
+                ->groupBy('allocatable_id')
+            : collect();
+
+        $posts->each(function ($post) use ($allocsByPost, $todayStr) {
+            $postAllocs = $allocsByPost->get($post->id, collect())
+                ->where('user_id', (int) ($post->designer_id ?? 0));
+            $futureHours = (float) $postAllocs
+                ->filter(fn ($a) => $a->work_date && \Carbon\Carbon::parse($a->work_date)->toDateString() > $todayStr)
+                ->sum('allocated_hours');
+            $post->shifted_hours_to_future = round($futureHours, 2);
+            $post->is_partially_shifted = $futureHours > 0;
+        });
 
         return response()->json([
             'data' => $posts,
@@ -102,7 +121,7 @@ class PlanPostController extends Controller
         ]);
 
         // --- 🔔 إشعار: إضافة بوست جديد للخطة ---
-        $plan->load('users', 'client');
+        $plan->load(['users:id,name', 'client:id,name']);
         Notification::send($plan->users, new SystemNotification([
             'title' => $isUrgent ? 'بوست عاجل جديد 🚨' : 'إضافة بوست جديد 📝',
             'body' => "تم إضافة صف بوست جديد بتاريخ {$this->formatTargetDate($post->target_date)} في خطة العميل {$plan->client->name}.",
@@ -329,8 +348,9 @@ class PlanPostController extends Controller
 
         $post->fill($data);
 
-        // 🛡️ إذا قام المستخدم بتعديل موعد التسليم يدوياً، تلغى صفة الترحيل حتى لا يُلغى تعديله لاحقاً عند الـ Rollback
-        if ($request->has('deadline') && !$request->has('is_displaced')) {
+        // 🛡️ إذا قام المستخدم بتعديل موعد التسليم يدوياً، تلغى صفة الترحيل وتنظف التخصيصات حتى لا تتعارض لاحقاً
+        $manualDeadlineUpdated = $request->has('deadline') && !$request->has('is_displaced');
+        if ($manualDeadlineUpdated) {
             $post->is_displaced = false;
             $post->original_deadline = null;
             $post->displaced_reason = null;
@@ -364,7 +384,12 @@ class PlanPostController extends Controller
                     'delivered_at',
                     'target_date',
                     'final_delivery_link',
-                    'final_delivered_at'
+                    'final_delivered_at',
+                    'is_urgent',
+                    'is_displaced',
+                    'original_deadline',
+                    'displaced_reason',
+                    'estimated_hours'
                 ];
 
                 $fieldsToLock = array_diff($changedFields, $excludedFromLock);
@@ -403,13 +428,34 @@ class PlanPostController extends Controller
         $oldTargetDate = $post->getOriginal('target_date');
         $newTargetDate = $post->target_date;
 
-        $dateChanged = ($oldDeadline !== $newDeadline) || ($oldTargetDate !== $newTargetDate);
+        $dateChanged = ($oldDeadline != $newDeadline) || ($oldTargetDate != $newTargetDate);
         $designerChanged = ($oldDesignerId != $newDesignerId);
+        $hoursOrTypeChanged = $post->isDirty('estimated_hours') || $post->isDirty('post_type');
 
         // --- 6. حفظ التعديلات نهائياً ---
         $post->save();
 
-        // --- 6.1. محرك الترحيل التلقائي للطوارئ والإرجاع الذكي الشامل ---
+        // --- 6.1. تنظيف ومواءمة تخصيصات الساعات مع التعديلات ---
+        $workloadService = app(\App\Services\WorkloadCascadingService::class);
+        if ($manualDeadlineUpdated) {
+            $workloadService->clearAllAllocations('plan_post', $post->id);
+        }
+        if ($designerChanged && $oldDesignerId) {
+            $workloadService->clearAllAllocations('plan_post', $post->id, (int) $oldDesignerId);
+            if ($post->is_displaced && !$manualDeadlineUpdated) {
+                $post->is_displaced = false;
+                $post->displaced_reason = null;
+                $post->saveQuietly();
+            }
+        }
+        if ($hoursOrTypeChanged && $newDesignerId) {
+            $workloadService->reconcileEstimatedHours('plan_post', $post->id, (int) $newDesignerId, $workloadService->getPostEstimatedHours($post));
+        }
+        if ($shouldNotifyDelivery || $shouldNotifyPublish || $post->final_delivered_at) {
+            $workloadService->cleanupCompletedTaskShiftState('plan_post', $post->id);
+        }
+
+        // --- 6.2. محرك الترحيل التلقائي للطوارئ والإرجاع الذكي الشامل ---
         $displacedItems = [];
         $rolledBackItems = [];
         $cascadeWarning = null;
@@ -421,7 +467,7 @@ class PlanPostController extends Controller
         if (!$wasUrgent && $isUrgentNow) {
             if ($newDesignerId) {
                 try {
-                    $cascadeResult = app(\App\Services\WorkloadCascadingService::class)->autoCascadeWorkload((int) $newDesignerId, $urgentDate, $post, $postTitle);
+                    $cascadeResult = $workloadService->autoCascadeWorkload((int) $newDesignerId, $urgentDate, $post, $postTitle);
                     $displacedItems = $cascadeResult['displaced_items'] ?? (is_array($cascadeResult) ? $cascadeResult : []);
                     $cascadeWarning = $cascadeResult['warning'] ?? null;
                 } catch (\Throwable $e) {
@@ -430,48 +476,43 @@ class PlanPostController extends Controller
             }
         }
         // ب) عند إلغاء تفعيل حالة الطوارئ أو تسليم المنشور العاجل بنجاح
-        elseif (($wasUrgent && !$isUrgentNow) || ($isUrgentNow && $shouldNotifyDelivery)) {
+        elseif (($wasUrgent && !$isUrgentNow) || ($isUrgentNow && ($shouldNotifyDelivery || $shouldNotifyPublish))) {
             $designerToRollback = $newDesignerId ?: $oldDesignerId;
             if ($designerToRollback) {
                 try {
-                    $rollbackResult = app(\App\Services\WorkloadCascadingService::class)->autoRollbackWorkload((int) $designerToRollback, $post, $postTitle);
+                    $rollbackResult = $workloadService->autoRollbackWorkload((int) $designerToRollback, $post, $postTitle);
                     $rolledBackItems = $rollbackResult['rolled_back_items'] ?? [];
                 } catch (\Throwable $e) {
                     \Illuminate\Support\Facades\Log::error("Error in autoRollbackWorkload for post {$post->id}: " . $e->getMessage());
                 }
             }
         }
-        // ج) إذا كان المنشور عاجلاً بالفعل وتغير المصمم المسند إليه
-        elseif ($wasUrgent && $isUrgentNow && $designerChanged) {
-            if ($oldDesignerId) {
+        // جـ) إذا كان المنشور عاجلاً بالفعل وتغير المصمم أو التاريخ
+        elseif ($wasUrgent && $isUrgentNow && ($designerChanged || $dateChanged)) {
+            if ($designerChanged && $oldDesignerId) {
                 try {
-                    $rollbackResult = app(\App\Services\WorkloadCascadingService::class)->autoRollbackWorkload((int) $oldDesignerId, $post, $postTitle);
+                    $rollbackResult = $workloadService->autoRollbackWorkload((int) $oldDesignerId, $post, $postTitle);
                     $rolledBackItems = array_merge($rolledBackItems, $rollbackResult['rolled_back_items'] ?? []);
                 } catch (\Throwable $e) {
                     \Illuminate\Support\Facades\Log::error("Error in autoRollbackWorkload on designer change for post {$post->id}: " . $e->getMessage());
                 }
+            } elseif ($dateChanged && $newDesignerId) {
+                try {
+                    $rollbackResult = $workloadService->autoRollbackWorkload((int) $newDesignerId, $post, $postTitle);
+                    $rolledBackItems = array_merge($rolledBackItems, $rollbackResult['rolled_back_items'] ?? []);
+                } catch (\Throwable $e) {
+                    \Illuminate\Support\Facades\Log::error("Error in autoRollbackWorkload on date change for post {$post->id}: " . $e->getMessage());
+                }
             }
+
             if ($newDesignerId) {
                 try {
-                    $cascadeResult = app(\App\Services\WorkloadCascadingService::class)->autoCascadeWorkload((int) $newDesignerId, $urgentDate, $post, $postTitle);
+                    $cascadeResult = $workloadService->autoCascadeWorkload((int) $newDesignerId, $urgentDate, $post, $postTitle);
                     $displacedItems = array_merge($displacedItems, $cascadeResult['displaced_items'] ?? []);
                     $cascadeWarning = $cascadeResult['warning'] ?? null;
                 } catch (\Throwable $e) {
-                    \Illuminate\Support\Facades\Log::error("Error in autoCascadeWorkload on designer change for post {$post->id}: " . $e->getMessage());
+                    \Illuminate\Support\Facades\Log::error("Error in autoCascadeWorkload on urgent update for post {$post->id}: " . $e->getMessage());
                 }
-            }
-        }
-        // د) إذا كان المنشور عاجلاً بالفعل وتغير تاريخه (الديدلاين أو تاريخ النشر)
-        elseif ($wasUrgent && $isUrgentNow && $dateChanged && $newDesignerId) {
-            try {
-                $rollbackResult = app(\App\Services\WorkloadCascadingService::class)->autoRollbackWorkload((int) $newDesignerId, $post, $postTitle);
-                $rolledBackItems = array_merge($rolledBackItems, $rollbackResult['rolled_back_items'] ?? []);
-
-                $cascadeResult = app(\App\Services\WorkloadCascadingService::class)->autoCascadeWorkload((int) $newDesignerId, $urgentDate, $post, $postTitle);
-                $displacedItems = array_merge($displacedItems, $cascadeResult['displaced_items'] ?? []);
-                $cascadeWarning = $cascadeResult['warning'] ?? null;
-            } catch (\Throwable $e) {
-                \Illuminate\Support\Facades\Log::error("Error in autoCascadeWorkload on date change for post {$post->id}: " . $e->getMessage());
             }
         }
 
@@ -1178,8 +1219,30 @@ class PlanPostController extends Controller
         $targetUser = ($targetUserId === $user->id) ? $user : \App\Models\User::find($targetUserId);
         $isMediaBuyer = $targetUser && $targetUser->job_title === 'Media Buyer';
 
-        // --- 2. بناء الاستعلام الأساسي للأدوار (مع جلب علاقة الخطة لاسمها) ---
-        $query = PlanPost::with('contentPlan:id,name'); // جلب اسم الخطة لتسهيل العرض
+        // --- 2. بناء الاستعلام الأساسي للأدوار (مع جلب علاقة الخطة لاسمها واستبعاد المؤرشف) ---
+        $query = PlanPost::operationalActive()
+            ->select([
+                'id',
+                'content_plan_id',
+                'designer_id',
+                'reviewer_ids',
+                'post_type',
+                'publishing_platform',
+                'is_urgent',
+                'is_displaced',
+                'original_deadline',
+                'displaced_reason',
+                'deadline',
+                'execution_started_at',
+                'delivered_at',
+                'final_delivered_at',
+                'actual_publish_status',
+                'review_status',
+                'manager_review_status',
+                'estimated_hours',
+                'created_at',
+            ])
+            ->with('contentPlan:id,name');
 
         if ($isMediaBuyer) {
             // 🔴 إذا كان الموظف Media Buyer: نجلب له كل المنشورات الممولة فقط (بصرف النظر عن التكليف)
@@ -1236,6 +1299,21 @@ class PlanPostController extends Controller
             $query->whereDate('deadline', '<=', $request->deadline_to);
         }
 
+        // ح. البحث النصي عبر المنشور أو المنصة أو اسم الخطة
+        if ($request->filled('search')) {
+            $term = '%' . trim((string) $request->search) . '%';
+            $query->where(function ($q) use ($term) {
+                $q->where('post_type', 'like', $term)
+                    ->orWhere('publishing_platform', 'like', $term)
+                    ->orWhere('objective', 'like', $term)
+                    ->orWhere('detailed_idea', 'like', $term)
+                    ->orWhere('caption', 'like', $term)
+                    ->orWhereHas('contentPlan', function ($planQ) use ($term) {
+                        $planQ->where('name', 'like', $term);
+                    });
+            });
+        }
+
         // --- 4. الترتيب الذكي (Smart Sorting) ---
         // الترتيب الافتراضي:
         // 1. المرفوض أولاً (لأنه يحتاج تعديل فوري)
@@ -1269,8 +1347,18 @@ class PlanPostController extends Controller
 
         // --- 7. حقن البيانات الإضافية والشارات الذكية (Smart Badges) ---
         $now = \Carbon\Carbon::now();
+        $todayStr = \Carbon\Carbon::today()->toDateString();
+        $postIds = collect($tasks->items())->pluck('id')->all();
+        $allocsByPost = !empty($postIds)
+            ? \App\Models\TaskWorkloadAllocation::where('user_id', $targetUserId)
+                ->where('allocatable_type', 'plan_post')
+                ->whereIn('allocatable_id', $postIds)
+                ->get(['id', 'allocatable_id', 'user_id', 'work_date', 'allocated_hours', 'is_shifted', 'shifted_from_date'])
+                ->groupBy('allocatable_id')
+            : collect();
+        $workloadService = app(\App\Services\WorkloadCascadingService::class);
 
-        $tasks->getCollection()->transform(function ($task) use ($usersMap, $now) {
+        $tasks->getCollection()->transform(function ($task) use ($usersMap, $now, $todayStr, $allocsByPost, $workloadService) {
             // إضافة الأسماء
             $task->designer_name = $usersMap[$task->designer_id] ?? 'غير معروف';
             $revNames = [];
@@ -1317,34 +1405,36 @@ class PlanPostController extends Controller
                 }
             }
 
-            // معلومات الساعات اليومية والمرحلة
-            $todayStr = \Carbon\Carbon::today()->toDateString();
-            $allocToday = \App\Models\TaskWorkloadAllocation::where('allocatable_type', 'plan_post')
-                ->where('allocatable_id', $task->id)
-                ->whereDate('work_date', $todayStr)
-                ->first();
+            // معلومات الساعات اليومية والمرحلة (مع منع N+1 queries)
+            $postAllocs = $allocsByPost->get($task->id, collect());
+            $allocToday = $postAllocs->first(function ($a) use ($todayStr) {
+                return $a->work_date && \Carbon\Carbon::parse($a->work_date)->toDateString() === $todayStr;
+            });
 
-            $totalEst = app(\App\Services\WorkloadCascadingService::class)->getPostEstimatedHours($task);
+            $totalEst = $workloadService->getPostEstimatedHours($task);
             $task->total_estimated_hours = $totalEst;
+            $isTaskCompleted = $workloadService->isItemCompleted($task, 'plan_post');
 
             if ($allocToday) {
                 $task->allocated_hours_today = (float) $allocToday->allocated_hours;
-                $task->is_shifted_to_today = !empty($allocToday->shifted_from_date);
-                $task->shifted_from_date = $allocToday->shifted_from_date ? \Carbon\Carbon::parse($allocToday->shifted_from_date)->toDateString() : null;
+                $task->is_shifted_to_today = !$isTaskCompleted && !empty($allocToday->shifted_from_date);
+                $task->shifted_from_date = (!$isTaskCompleted && $allocToday->shifted_from_date)
+                    ? \Carbon\Carbon::parse($allocToday->shifted_from_date)->toDateString()
+                    : null;
             } else {
-                $otherAllocs = \App\Models\TaskWorkloadAllocation::where('allocatable_type', 'plan_post')
-                    ->where('allocatable_id', $task->id)
-                    ->whereDate('work_date', '!=', $todayStr)
+                $otherAllocs = (float) $postAllocs
+                    ->filter(fn ($a) => $a->work_date && \Carbon\Carbon::parse($a->work_date)->toDateString() !== $todayStr)
                     ->sum('allocated_hours');
-                $task->allocated_hours_today = max(0, round($totalEst - $otherAllocs, 2));
+                $task->allocated_hours_today = $isTaskCompleted ? 0 : max(0, round($totalEst - $otherAllocs, 2));
                 $task->is_shifted_to_today = false;
                 $task->shifted_from_date = null;
             }
 
-            $futureShifted = (float) \App\Models\TaskWorkloadAllocation::where('allocatable_type', 'plan_post')
-                ->where('allocatable_id', $task->id)
-                ->whereDate('work_date', '>', $todayStr)
-                ->sum('allocated_hours');
+            $futureShifted = $isTaskCompleted
+                ? 0.0
+                : (float) $postAllocs
+                    ->filter(fn ($a) => $a->work_date && \Carbon\Carbon::parse($a->work_date)->toDateString() > $todayStr)
+                    ->sum('allocated_hours');
             $task->shifted_hours_to_future = round($futureShifted, 2);
             $task->is_partially_shifted = ($futureShifted > 0);
 
@@ -1398,13 +1488,16 @@ class PlanPostController extends Controller
             $designerId = $post->designer_id;
             $postTitle = $post->post_type ? "منشور {$post->post_type}" : "منشور خطة #{$post->id}";
 
+            $workloadService = app(\App\Services\WorkloadCascadingService::class);
+            $workloadService->clearAllAllocations('plan_post', $post->id);
+
             // تنفيذ عملية الحذف
             $post->delete();
 
             // ↩️ إذا كان المنشور المحذوف عاجلاً، نعيد المهام التي كانت مرحّلة بسببه
             if ($isUrgent && $designerId) {
                 try {
-                    app(\App\Services\WorkloadCascadingService::class)->autoRollbackWorkload((int) $designerId, $post, $postTitle);
+                    $workloadService->autoRollbackWorkload((int) $designerId, $post, $postTitle);
                 } catch (\Throwable $re) {
                     \Illuminate\Support\Facades\Log::error("Error in autoRollbackWorkload on delete for post {$post->id}: " . $re->getMessage());
                 }
@@ -1463,6 +1556,13 @@ class PlanPostController extends Controller
      */
     public function restoreDeadline(PlanPost $post)
     {
+        $user = auth()->user();
+        if (!$user || (!$user->isManager() && !$user->hasPermission('workload.manage'))) {
+            return response()->json([
+                'message' => 'غير مصرح لك باسترجاع موعد التسليم.',
+            ], 403);
+        }
+
         if (!$post->is_displaced || !$post->original_deadline) {
             return response()->json([
                 'message' => 'هذا المنشور ليس مرحلاً أو لا يمتلك موعداً أصلياً مسجلاً.',
@@ -1474,6 +1574,8 @@ class PlanPostController extends Controller
         $post->is_displaced = false;
         $post->displaced_reason = null;
         $post->saveQuietly();
+
+        app(\App\Services\WorkloadCascadingService::class)->clearAllAllocations('plan_post', $post->id);
 
         return response()->json([
             'message' => 'تم استرجاع موعد التسليم الأصلي بنجاح ↩️',

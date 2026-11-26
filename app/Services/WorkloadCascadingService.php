@@ -86,7 +86,8 @@ class WorkloadCascadingService
 
         if (!empty($post->post_type)) {
             $trimmedType = trim($post->post_type);
-            $estimate = PlanItemEstimate::where('name', 'like', '%' . $trimmedType . '%')->first();
+            $estimate = PlanItemEstimate::whereRaw('LOWER(TRIM(name)) = ?', [strtolower($trimmedType)])->first()
+                ?? PlanItemEstimate::where('name', 'like', '%' . $trimmedType . '%')->first();
             if ($estimate && $estimate->estimated_hours > 0) {
                 return (float) $estimate->estimated_hours;
             }
@@ -243,7 +244,8 @@ class WorkloadCascadingService
             ->keyBy(fn($a) => "{$a->allocatable_type}_{$a->allocatable_id}");
 
         // 2. جلب منشورات الخطط غير المسلمة أو المرفوضة المطلوب تعديلها
-        $planPosts = PlanPost::with(['plan.client'])
+        $planPosts = PlanPost::operationalActive()
+            ->with(['plan.client'])
             ->where('designer_id', $userId)
             ->whereNull('final_delivered_at')
             ->where(function ($q) {
@@ -264,14 +266,16 @@ class WorkloadCascadingService
             ->get();
 
         // 3. جلب مهام المشاريع العامة
-        $tasks = Task::with('project')
+        $tasks = Task::whereProjectActive()
+            ->with('project')
             ->where('assigned_to', $userId)
             ->where('status', '!=', 'completed')
             ->whereDate('due_date', $targetDate)
             ->get();
 
         // 4. جلب المهام السريعة
-        $quickTasks = QuickTask::with(['creator', 'assignee'])
+        $quickTasks = QuickTask::active()
+            ->with(['creator', 'assignee'])
             ->where('assigned_to', $userId)
             ->where('status', '!=', 'completed')
             ->whereDate('deadline', $targetDate)
@@ -283,17 +287,17 @@ class WorkloadCascadingService
             $id = (int) $alloc->allocatable_id;
 
             if ($type === 'plan_post' && !$planPosts->contains('id', $id)) {
-                $post = PlanPost::with(['plan.client'])->find($id);
+                $post = PlanPost::operationalActive()->with(['plan.client'])->find($id);
                 if ($post && !$post->final_delivered_at) {
                     $planPosts->push($post);
                 }
             } elseif ($type === 'task' && !$tasks->contains('id', $id)) {
-                $task = Task::with('project')->find($id);
+                $task = Task::whereProjectActive()->with('project')->find($id);
                 if ($task && $task->status !== 'completed') {
                     $tasks->push($task);
                 }
             } elseif ($type === 'quick_task' && !$quickTasks->contains('id', $id)) {
-                $qt = QuickTask::with(['creator', 'assignee'])->find($id);
+                $qt = QuickTask::active()->with(['creator', 'assignee'])->find($id);
                 if ($qt && $qt->status !== 'completed') {
                     $quickTasks->push($qt);
                 }
@@ -303,7 +307,7 @@ class WorkloadCascadingService
         // 6. ربط بيانات الساعات اليومية والمرحلة لكل عنصر وحساب إجمالي الساعات
         $totalHours = 0.0;
 
-        $attachWorkloadMetadata = function ($item, string $type) use ($targetDate, $dayAllocations, &$totalHours) {
+        $attachWorkloadMetadata = function ($item, string $type) use ($userId, $targetDate, $dayAllocations, &$totalHours) {
             $totalEst = $this->getItemEstimatedHours($item, $type);
             $allocKey = "{$type}_{$item->id}";
             $alloc = $dayAllocations->get($allocKey);
@@ -314,8 +318,9 @@ class WorkloadCascadingService
                 $shiftedFrom = $alloc->shifted_from_date ? Carbon::parse($alloc->shifted_from_date)->toDateString() : null;
                 $shiftReason = $alloc->shift_reason;
             } else {
-                // فحص ما إذا كان هناك ساعات مرحلة إلى أيام أخرى من هذه المهمة
-                $otherAllocSum = (float) TaskWorkloadAllocation::where('allocatable_type', $type)
+                // فحص ما إذا كان هناك ساعات مرحلة إلى أيام أخرى من هذه المهمة لنفس الموظف
+                $otherAllocSum = (float) TaskWorkloadAllocation::where('user_id', $userId)
+                    ->where('allocatable_type', $type)
                     ->where('allocatable_id', $item->id)
                     ->whereDate('work_date', '!=', $targetDate)
                     ->sum('allocated_hours');
@@ -326,8 +331,9 @@ class WorkloadCascadingService
                 $shiftReason = $item->displaced_reason;
             }
 
-            // فحص إجمالي الساعات المرحلة إلى المستقبل من هذه المهمة
-            $shiftedToFuture = (float) TaskWorkloadAllocation::where('allocatable_type', $type)
+            // فحص إجمالي الساعات المرحلة إلى المستقبل من هذه المهمة لنفس الموظف
+            $shiftedToFuture = (float) TaskWorkloadAllocation::where('user_id', $userId)
+                ->where('allocatable_type', $type)
                 ->where('allocatable_id', $item->id)
                 ->whereDate('work_date', '>', $targetDate)
                 ->sum('allocated_hours');
@@ -374,13 +380,36 @@ class WorkloadCascadingService
     /**
      * تشفيت عدد محدد من الساعات من مهمة معينة إلى يوم عمل آخر
      */
-    public function shiftTaskHours(int $userId, string $taskType, int $taskId, float $hoursToShift, string $fromDate, string $toDate, ?string $reason = null): array
-    {
-        return DB::transaction(function () use ($userId, $taskType, $taskId, $hoursToShift, $fromDate, $toDate, $reason) {
-            User::where('id', $userId)->lockForUpdate()->first();
+    public function shiftTaskHours(
+        int $userId,
+        string $taskType,
+        int $taskId,
+        float $hoursToShift,
+        string $fromDate,
+        string $toDate,
+        ?string $reason = null,
+        string $shiftSource = 'manual',
+        ?string $cascadeSourceType = null,
+        ?int $cascadeSourceId = null
+    ): array {
+        return DB::transaction(function () use ($userId, $taskType, $taskId, $hoursToShift, $fromDate, $toDate, $reason, $shiftSource, $cascadeSourceType, $cascadeSourceId) {
+            $targetUser = User::where('id', $userId)->lockForUpdate()->first();
 
             $fromDateCarbon = Carbon::parse($fromDate)->toDateString();
             $toDateCarbon = Carbon::parse($toDate)->toDateString();
+
+            if ($fromDateCarbon === $toDateCarbon) {
+                throw new \InvalidArgumentException("لا يمكن ترحيل الساعات إلى نفس التاريخ.");
+            }
+
+            if ($shiftSource === 'manual') {
+                if ($toDateCarbon < Carbon::today()->toDateString()) {
+                    throw new \InvalidArgumentException("لا يمكن ترحيل الساعات إلى تاريخ في الماضي.");
+                }
+                if ($targetUser && !$targetUser->isWorkingDay($toDateCarbon)) {
+                    throw new \InvalidArgumentException("لا يمكن ترحيل الساعات إلى يوم عطلة أسبوعية للموظف.");
+                }
+            }
 
             $item = $this->findTaskItem($taskType, $taskId);
             if (!$item) {
@@ -392,10 +421,24 @@ class WorkloadCascadingService
                 throw new \InvalidArgumentException("لا يمكن تشفيت مهمة مكتملة بالفعل.");
             }
 
+            // قفل أمان: عدم تجاوز تاريخ النشر المخطط أو تاريخ انتهاء المشروع عند الترحيل
+            if ($taskType === 'plan_post' && !empty($item->target_date)) {
+                $publishDateStr = Carbon::parse($item->target_date)->toDateString();
+                if ($toDateCarbon > $publishDateStr) {
+                    throw new \InvalidArgumentException("لا يمكن ترحيل ساعات المنشور لما بعد تاريخ النشر المخطط ({$publishDateStr}).");
+                }
+            } elseif ($taskType === 'task' && $item->project && !empty($item->project->end_date)) {
+                $projectEndStr = Carbon::parse($item->project->end_date)->toDateString();
+                if ($toDateCarbon > $projectEndStr) {
+                    throw new \InvalidArgumentException("لا يمكن ترحيل ساعات المهمة لما بعد تاريخ انتهاء المشروع ({$projectEndStr}).");
+                }
+            }
+
             $totalEstimatedHours = $this->getItemEstimatedHours($item, $taskType);
 
-            // حساب الساعات المتاحة حالياً في اليوم المصدر
-            $sourceAlloc = TaskWorkloadAllocation::where('allocatable_type', $taskType)
+            // حساب الساعات المتاحة حالياً في اليوم المصدر لنفس الموظف
+            $sourceAlloc = TaskWorkloadAllocation::where('user_id', $userId)
+                ->where('allocatable_type', $taskType)
                 ->where('allocatable_id', $taskId)
                 ->whereDate('work_date', $fromDateCarbon)
                 ->first();
@@ -403,7 +446,8 @@ class WorkloadCascadingService
             if ($sourceAlloc) {
                 $currentSourceHours = (float) $sourceAlloc->allocated_hours;
             } else {
-                $otherAllocSum = (float) TaskWorkloadAllocation::where('allocatable_type', $taskType)
+                $otherAllocSum = (float) TaskWorkloadAllocation::where('user_id', $userId)
+                    ->where('allocatable_type', $taskType)
                     ->where('allocatable_id', $taskId)
                     ->sum('allocated_hours');
                 $currentSourceHours = max(0.0, round($totalEstimatedHours - $otherAllocSum, 2));
@@ -420,6 +464,14 @@ class WorkloadCascadingService
             if ($hoursToShift <= 0) {
                 throw new \InvalidArgumentException("عدد الساعات المراد تشفيتها يجب أن يكون أكبر من الصفر");
             }
+
+            // الحفاظ على التاريخ الجذري الأصلي في حالات الترحيل المتتالي (الدومينو)
+            $effectiveOriginDate = ($sourceAlloc && $sourceAlloc->is_shifted && $sourceAlloc->shifted_from_date)
+                ? Carbon::parse($sourceAlloc->shifted_from_date)->toDateString()
+                : $fromDateCarbon;
+
+            $effectiveCascadeType = $cascadeSourceType ?? ($sourceAlloc?->cascade_source_type);
+            $effectiveCascadeId = $cascadeSourceId ?? ($sourceAlloc?->cascade_source_id);
 
             $remainingSourceHours = round($currentSourceHours - $hoursToShift, 2);
 
@@ -440,6 +492,7 @@ class WorkloadCascadingService
                         'work_date' => $fromDateCarbon,
                         'allocated_hours' => $remainingSourceHours,
                         'is_shifted' => false,
+                        'shift_source' => 'manual',
                         'shifted_from_date' => null,
                         'shift_reason' => null,
                     ]);
@@ -447,7 +500,8 @@ class WorkloadCascadingService
             }
 
             // تحديث اليوم المستهدف
-            $targetAlloc = TaskWorkloadAllocation::where('allocatable_type', $taskType)
+            $targetAlloc = TaskWorkloadAllocation::where('user_id', $userId)
+                ->where('allocatable_type', $taskType)
                 ->where('allocatable_id', $taskId)
                 ->whereDate('work_date', $toDateCarbon)
                 ->first();
@@ -455,7 +509,14 @@ class WorkloadCascadingService
             if ($targetAlloc) {
                 $targetAlloc->allocated_hours = round($targetAlloc->allocated_hours + $hoursToShift, 2);
                 $targetAlloc->is_shifted = true;
-                $targetAlloc->shifted_from_date = $fromDateCarbon;
+                if (empty($targetAlloc->shifted_from_date)) {
+                    $targetAlloc->shifted_from_date = $effectiveOriginDate;
+                }
+                $targetAlloc->shift_source = $shiftSource;
+                if ($effectiveCascadeType && $effectiveCascadeId) {
+                    $targetAlloc->cascade_source_type = $effectiveCascadeType;
+                    $targetAlloc->cascade_source_id = $effectiveCascadeId;
+                }
                 if ($reason) $targetAlloc->shift_reason = $reason;
                 $targetAlloc->save();
             } else {
@@ -466,15 +527,18 @@ class WorkloadCascadingService
                     'work_date' => $toDateCarbon,
                     'allocated_hours' => round($hoursToShift, 2),
                     'is_shifted' => true,
-                    'shifted_from_date' => $fromDateCarbon,
-                    'shift_reason' => $reason ?: "تم تشفيت {$hoursToShift} ساعة من تاريخ {$fromDateCarbon}",
+                    'shift_source' => $shiftSource,
+                    'shifted_from_date' => $effectiveOriginDate,
+                    'shift_reason' => $reason ?: "تم ترحيل {$hoursToShift} ساعة من تاريخ {$fromDateCarbon}",
+                    'cascade_source_type' => $effectiveCascadeType,
+                    'cascade_source_id' => $effectiveCascadeId,
                 ]);
             }
 
-            // تحديث حالة التشفيت في السجل الأصلي
+            // تحديث حالة الترحيل في السجل الأصلي
             $item->is_displaced = true;
             if (empty($item->displaced_reason)) {
-                $item->displaced_reason = $reason ?: "تم تشفيت {$hoursToShift} ساعة إلى تاريخ {$toDateCarbon}";
+                $item->displaced_reason = $reason ?: "تم ترحيل {$hoursToShift} ساعة إلى تاريخ {$toDateCarbon}";
             }
             $item->save();
 
@@ -500,7 +564,8 @@ class WorkloadCascadingService
 
             $dateCarbon = Carbon::parse($targetDate)->toDateString();
 
-            $targetAlloc = TaskWorkloadAllocation::where('allocatable_type', $taskType)
+            $targetAlloc = TaskWorkloadAllocation::where('user_id', $userId)
+                ->where('allocatable_type', $taskType)
                 ->where('allocatable_id', $taskId)
                 ->whereDate('work_date', $dateCarbon)
                 ->where('is_shifted', true)
@@ -511,10 +576,11 @@ class WorkloadCascadingService
             }
 
             $hoursToRestore = (float) $targetAlloc->allocated_hours;
-            $originDate = $targetAlloc->shifted_from_date;
+            $originDate = $targetAlloc->shifted_from_date ? Carbon::parse($targetAlloc->shifted_from_date)->toDateString() : null;
 
             if ($originDate) {
-                $sourceAlloc = TaskWorkloadAllocation::where('allocatable_type', $taskType)
+                $sourceAlloc = TaskWorkloadAllocation::where('user_id', $userId)
+                    ->where('allocatable_type', $taskType)
                     ->where('allocatable_id', $taskId)
                     ->whereDate('work_date', $originDate)
                     ->first();
@@ -530,14 +596,16 @@ class WorkloadCascadingService
                         'work_date' => $originDate,
                         'allocated_hours' => $hoursToRestore,
                         'is_shifted' => false,
+                        'shift_source' => 'manual',
                     ]);
                 }
             }
 
             $targetAlloc->delete();
 
-            // فحص هل ما زال هناك أي سجلات مشفتة أخرى لهذه المهمة
-            $hasAnyOtherShift = TaskWorkloadAllocation::where('allocatable_type', $taskType)
+            // فحص هل ما زال هناك أي سجلات مشفتة أخرى لهذه المهمة لنفس الموظف
+            $hasAnyOtherShift = TaskWorkloadAllocation::where('user_id', $userId)
+                ->where('allocatable_type', $taskType)
                 ->where('allocatable_id', $taskId)
                 ->where('is_shifted', true)
                 ->exists();
@@ -557,6 +625,92 @@ class WorkloadCascadingService
                 'item_title' => $item ? $this->getItemTitle($item, $taskType) : '',
             ];
         });
+    }
+
+    /**
+     * تنظيف جميع تخصيصات ساعات مهمة معينة (عند الحذف أو إعادة الإسناد أو تعديل الديدلاين يدوياً)
+     */
+    public function clearAllAllocations(string $taskType, int $taskId, ?int $userId = null): int
+    {
+        $query = TaskWorkloadAllocation::where('allocatable_type', $taskType)
+            ->where('allocatable_id', $taskId);
+        if ($userId !== null) {
+            $query->where('user_id', $userId);
+        }
+        return $query->delete();
+    }
+
+    /**
+     * تنظيف الساعات المشفتة مستقبلاً عند اكتمال/تسليم المهمة مع الإبقاء على ساعات اليوم للإحصاء
+     */
+    public function cleanupCompletedTaskShiftState(string $taskType, int $taskId, ?int $userId = null): int
+    {
+        $today = Carbon::today()->toDateString();
+        $query = TaskWorkloadAllocation::where('allocatable_type', $taskType)
+            ->where('allocatable_id', $taskId)
+            ->where(function ($q) use ($today) {
+                $q->whereDate('work_date', '>', $today)
+                  ->orWhere('is_shifted', true);
+            });
+        if ($userId !== null) {
+            $query->where('user_id', $userId);
+        }
+        $deleted = $query->delete();
+
+        $item = $this->findTaskItem($taskType, $taskId);
+        if ($item && $item->is_displaced) {
+            $item->is_displaced = false;
+            $item->displaced_reason = null;
+            $item->saveQuietly();
+        }
+
+        return $deleted;
+    }
+
+    /**
+     * مواءمة التخصيصات عند تقليص الساعات المقدرة للمهمة حتى لا تتجاوز المجموع المسموح
+     */
+    public function reconcileEstimatedHours(string $taskType, int $taskId, int $userId, float $newTotalHours): void
+    {
+        $allocations = TaskWorkloadAllocation::where('user_id', $userId)
+            ->where('allocatable_type', $taskType)
+            ->where('allocatable_id', $taskId)
+            ->orderByDesc('work_date')
+            ->get();
+
+        $currentSum = (float) $allocations->sum('allocated_hours');
+        if ($currentSum <= $newTotalHours) {
+            return;
+        }
+
+        $excess = round($currentSum - $newTotalHours, 2);
+        foreach ($allocations as $alloc) {
+            if ($excess <= 0) {
+                break;
+            }
+            $hours = (float) $alloc->allocated_hours;
+            if ($hours <= $excess) {
+                $excess = round($excess - $hours, 2);
+                $alloc->delete();
+            } else {
+                $alloc->allocated_hours = round($hours - $excess, 2);
+                $alloc->save();
+                $excess = 0.0;
+            }
+        }
+
+        $hasShift = TaskWorkloadAllocation::where('user_id', $userId)
+            ->where('allocatable_type', $taskType)
+            ->where('allocatable_id', $taskId)
+            ->where('is_shifted', true)
+            ->exists();
+
+        $item = $this->findTaskItem($taskType, $taskId);
+        if (!$hasShift && $item && $item->is_displaced) {
+            $item->is_displaced = false;
+            $item->displaced_reason = null;
+            $item->saveQuietly();
+        }
     }
 
     /**
@@ -635,7 +789,10 @@ class WorkloadCascadingService
                         $hoursToShift,
                         $dateString,
                         $nextWorkingDay->toDateString(),
-                        "تم ترحيل {$hoursToShift} ساعة تلقائياً لإفساح المجال للمهمة الطارئة: {$urgentTitle}"
+                        "تم ترحيل {$hoursToShift} ساعة تلقائياً لإفساح المجال للمهمة الطارئة: {$urgentTitle}",
+                        'auto',
+                        $urgentType,
+                        (int) $urgentId
                     );
 
                     $displacedItems[] = [
@@ -681,16 +838,37 @@ class WorkloadCascadingService
             $user = User::where('id', $userId)->lockForUpdate()->first();
             $userCapacity = $this->getUserDailyCapacity($user);
 
+            if (is_object($urgentItem)) {
+                $resolvedUrgentId = (int) $urgentItem->id;
+                $resolvedUrgentType = ($urgentItem instanceof PlanPost) ? 'plan_post' : (($urgentItem instanceof Task) ? 'task' : 'quick_task');
+            } else {
+                $resolvedUrgentId = $urgentItem ? (int) $urgentItem : null;
+                $resolvedUrgentType = $urgentType;
+            }
+
             $rolledBackItems = [];
-            $displacedAllocations = TaskWorkloadAllocation::where('user_id', $userId)
+            $allocQuery = TaskWorkloadAllocation::where('user_id', $userId)
                 ->where('is_shifted', true)
-                ->whereNotNull('shifted_from_date')
-                ->orderBy('work_date', 'asc')
-                ->get();
+                ->where('shift_source', 'auto')
+                ->whereNotNull('shifted_from_date');
+
+            if ($resolvedUrgentId && $resolvedUrgentType) {
+                $allocQuery->where(function ($q) use ($resolvedUrgentType, $resolvedUrgentId) {
+                    $q->where(function ($match) use ($resolvedUrgentType, $resolvedUrgentId) {
+                        $match->where('cascade_source_type', $resolvedUrgentType)
+                              ->where('cascade_source_id', $resolvedUrgentId);
+                    })->orWhereNull('cascade_source_id');
+                });
+            }
+
+            $displacedAllocations = $allocQuery->orderBy('work_date', 'asc')->get();
+            $todayStr = Carbon::today()->toDateString();
 
             foreach ($displacedAllocations as $alloc) {
-                $originDate = $alloc->shifted_from_date;
-                if (!$originDate) continue;
+                $originDate = $alloc->shifted_from_date ? Carbon::parse($alloc->shifted_from_date)->toDateString() : null;
+                if (!$originDate || $originDate < $todayStr) {
+                    continue;
+                }
 
                 $originSchedule = $this->getEmployeeDaySchedule($userId, $originDate);
                 $neededHours = (float) $alloc->allocated_hours;
@@ -824,7 +1002,8 @@ class WorkloadCascadingService
             ->keyBy(fn($a) => "{$a->allocatable_type}_{$a->allocatable_id}");
 
         // 2. جلب بوستات الخطط
-        $planPosts = PlanPost::with(['plan.client'])
+        $planPosts = PlanPost::operationalActive()
+            ->with(['plan.client'])
             ->where('designer_id', $userId)
             ->where(function ($q) use ($targetDate) {
                 $q->whereDate('deadline', $targetDate)
@@ -835,13 +1014,15 @@ class WorkloadCascadingService
             ->get();
 
         // 3. جلب مهام المشاريع
-        $tasks = Task::with('project')
+        $tasks = Task::whereProjectActive()
+            ->with('project')
             ->where('assigned_to', $userId)
             ->whereDate('due_date', $targetDate)
             ->get();
 
         // 4. جلب المهام السريعة
-        $quickTasks = QuickTask::with(['creator', 'assignee'])
+        $quickTasks = QuickTask::active()
+            ->with(['creator', 'assignee'])
             ->where('assigned_to', $userId)
             ->whereDate('deadline', $targetDate)
             ->get();
@@ -851,13 +1032,13 @@ class WorkloadCascadingService
             $type = $alloc->allocatable_type;
             $id = (int) $alloc->allocatable_id;
             if ($type === 'plan_post' && !$planPosts->contains('id', $id)) {
-                $p = PlanPost::with(['plan.client'])->find($id);
+                $p = PlanPost::operationalActive()->with(['plan.client'])->find($id);
                 if ($p) $planPosts->push($p);
             } elseif ($type === 'task' && !$tasks->contains('id', $id)) {
-                $t = Task::with('project')->find($id);
+                $t = Task::whereProjectActive()->with('project')->find($id);
                 if ($t) $tasks->push($t);
             } elseif ($type === 'quick_task' && !$quickTasks->contains('id', $id)) {
-                $q = QuickTask::with(['creator', 'assignee'])->find($id);
+                $q = QuickTask::active()->with(['creator', 'assignee'])->find($id);
                 if ($q) $quickTasks->push($q);
             }
         }
@@ -871,7 +1052,7 @@ class WorkloadCascadingService
         $shiftedTasksCount = 0;
 
         $collector = function ($item, string $type) use (
-            $targetDate, $dayAllocations, &$rawItems, &$shiftsAlerts,
+            $userId, $targetDate, $dayAllocations, &$rawItems, &$shiftsAlerts,
             &$totalHours, &$completedHours, &$shiftedInHours, &$shiftedOutHours, &$shiftedTasksCount
         ) {
             $totalEst = $this->getItemEstimatedHours($item, $type);
@@ -884,7 +1065,8 @@ class WorkloadCascadingService
                 $shiftedFrom = $alloc->shifted_from_date ? Carbon::parse($alloc->shifted_from_date)->toDateString() : null;
                 $shiftReason = $alloc->shift_reason;
             } else {
-                $otherAllocSum = (float) TaskWorkloadAllocation::where('allocatable_type', $type)
+                $otherAllocSum = (float) TaskWorkloadAllocation::where('user_id', $userId)
+                    ->where('allocatable_type', $type)
                     ->where('allocatable_id', $item->id)
                     ->whereDate('work_date', '!=', $targetDate)
                     ->sum('allocated_hours');
@@ -894,7 +1076,8 @@ class WorkloadCascadingService
                 $shiftReason = $item->displaced_reason;
             }
 
-            $shiftedToFuture = (float) TaskWorkloadAllocation::where('allocatable_type', $type)
+            $shiftedToFuture = (float) TaskWorkloadAllocation::where('user_id', $userId)
+                ->where('allocatable_type', $type)
                 ->where('allocatable_id', $item->id)
                 ->whereDate('work_date', '>', $targetDate)
                 ->sum('allocated_hours');

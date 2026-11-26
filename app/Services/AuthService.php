@@ -15,6 +15,7 @@ class AuthService
         }
 
         $user = auth()->user();
+        $user->append('permission_codes');
 
         activity('Auth')
             ->causedBy($user)

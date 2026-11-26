@@ -9,3 +9,13 @@ Artisan::command('inspire', function () {
 })->purpose('Display an inspiring quote');
 
 Schedule::command('plans:auto-duplicate')->dailyAt('01:00');
+
+Schedule::command('archive:run-auto')
+    ->dailyAt('02:30')
+    ->timezone((string) config('subscriptions.scheduler.timezone', 'Africa/Cairo'))
+    ->withoutOverlapping();
+
+Schedule::command('subscriptions:check-expiries --queue')
+    ->dailyAt((string) config('subscriptions.scheduler.daily_check_time', '08:00'))
+    ->timezone((string) config('subscriptions.scheduler.timezone', 'Africa/Cairo'))
+    ->withoutOverlapping();

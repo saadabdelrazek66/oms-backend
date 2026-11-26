@@ -2,11 +2,14 @@
 
 namespace App\Modules\QuickTasks\Models;
 
+use App\Traits\Archivable;
 use Illuminate\Database\Eloquent\Model;
 use App\Models\User;
 
 class QuickTask extends Model
 {
+    use Archivable;
+
     protected $table = 'quick_tasks';
 
     protected $fillable = [

@@ -6,4 +6,5 @@ return [
     AppServiceProvider::class,
     App\Modules\Notifications\Providers\NotificationServiceProvider::class,
     App\Modules\Finance\Providers\FinanceServiceProvider::class,
+    App\Modules\Subscriptions\Providers\SubscriptionsServiceProvider::class,
 ];

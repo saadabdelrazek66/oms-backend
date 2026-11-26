@@ -2,6 +2,8 @@
 
 namespace App\Models;
 
+use App\Traits\Archivable;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Spatie\Activitylog\LogOptions;
@@ -9,7 +11,7 @@ use Spatie\Activitylog\Traits\LogsActivity;
 
 class PlanPost extends Model
 {
-    use HasFactory, LogsActivity;
+    use HasFactory, LogsActivity, Archivable;
 
     protected $guarded = ['id', 'created_at', 'updated_at'];
 
@@ -72,5 +74,16 @@ class PlanPost extends Model
     public function messages()
     {
         return $this->hasMany(PostMessage::class, 'plan_post_id');
+    }
+
+    /**
+     * Exclude archived posts and posts whose parent content plan is archived.
+     */
+    public function scopeOperationalActive(Builder $query): Builder
+    {
+        return $query->active()->where(function (Builder $q) {
+            $q->whereNull($this->qualifyColumn('content_plan_id'))
+              ->orWhereHas('contentPlan', fn (Builder $cq) => $cq->active());
+        });
     }
 }

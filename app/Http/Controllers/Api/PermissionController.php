@@ -33,6 +33,7 @@ class PermissionController extends Controller
             'users' => 'المستخدمين وفريق العمل',
             'logs' => 'سجل النظام والنشاطات',
             'trash' => 'سلة المهملات والمحفوظات',
+            'archive' => 'الأرشيف المركزي (Archive Drive)',
         ];
 
         $result = [];

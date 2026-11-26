@@ -81,7 +81,9 @@ class ClientVaultController extends Controller
     public function index(Request $request)
     {
         $this->ensureVaultUnlocked($request);
-        $clients = Client::with('credentials')->get();
+        $clients = Client::select(['id', 'name', 'logo'])
+            ->with('credentials:id,client_id,platform,login_url,username,password,two_factor_notes')
+            ->get();
         $jsonData = json_encode($clients);
 
         $key = env('VAULT_SECRET_KEY', 'OctoSpaceSecureVaultKey2026!@#$*');

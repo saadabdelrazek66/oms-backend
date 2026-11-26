@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Spatie\Activitylog\Traits\LogsActivity;
 use Spatie\Activitylog\LogOptions;
@@ -78,5 +79,16 @@ class Task extends Model
     public function settlementTransaction()
     {
         return $this->belongsTo(\App\Modules\Finance\Models\FinancialTransaction::class, 'financial_transaction_id');
+    }
+
+    /**
+     * Exclude tasks whose parent project is archived.
+     */
+    public function scopeWhereProjectActive(Builder $query): Builder
+    {
+        return $query->where(function (Builder $q) {
+            $q->whereNull($this->qualifyColumn('project_id'))
+              ->orWhereHas('project', fn (Builder $pq) => $pq->active());
+        });
     }
 }

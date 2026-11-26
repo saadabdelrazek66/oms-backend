@@ -481,5 +481,7 @@ class NotificationTemplateSeeder extends Seeder
                 ]
             );
         }
+
+        $this->call(\App\Modules\Subscriptions\Database\Seeders\SubscriptionTemplateSeeder::class);
     }
 }

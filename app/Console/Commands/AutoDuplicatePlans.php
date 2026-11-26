@@ -17,8 +17,8 @@ class AutoDuplicatePlans extends Command
     {
         $this->info('بدأ فحص الخطط للتكرار التلقائي...');
 
-        // نجلب كل الخطط المفعل تكرارها
-        $plans = ContentPlan::where('is_recurring', true)->get();
+        // نجلب كل الخطط النشطة المفعل تكرارها
+        $plans = ContentPlan::active()->where('is_recurring', true)->get();
 
         if ($plans->isEmpty()) {
             $this->info('لا توجد خطط مفعل عليها التكرار التلقائي.');

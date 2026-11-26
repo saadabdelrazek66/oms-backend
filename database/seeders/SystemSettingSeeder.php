@@ -356,6 +356,90 @@ class SystemSettingSeeder extends Seeder
                 'options' => null,
                 'sort_order' => 61,
             ],
+
+            // ==========================================
+            // 🗄️ 6.1. قواعد الأرشفة التلقائية (Auto-Archive)
+            // ==========================================
+            [
+                'key' => 'auto_archive_enabled',
+                'value' => '1',
+                'group' => 'storage',
+                'type' => 'boolean',
+                'name_ar' => 'تفعيل الأرشفة التلقائية اليومية',
+                'description_ar' => 'نقل العناصر التي استوفت شروط الأرشفة وتجاوزت المهلة الزمنية تلقائياً إلى الأرشيف المركزي يومياً.',
+                'options' => null,
+                'sort_order' => 62,
+            ],
+            [
+                'key' => 'auto_archive_require_completed',
+                'value' => '1',
+                'group' => 'storage',
+                'type' => 'boolean',
+                'name_ar' => 'اشتراط اكتمال/تسليم العنصر قبل الأرشفة التلقائية',
+                'description_ar' => 'عند التفعيل، لا يُؤرشف تلقائياً إلا العناصر المكتملة أو المسلّمة. عند التعطيل، يتم أرشفة العناصر المنتهية زمنياً حتى لو لم تكتمل.',
+                'options' => null,
+                'sort_order' => 63,
+            ],
+            [
+                'key' => 'auto_archive_projects_days',
+                'value' => '14',
+                'group' => 'storage',
+                'type' => 'number',
+                'name_ar' => 'مهلة أرشفة المشاريع تلقائياً (بالأيام)',
+                'description_ar' => 'عدد الأيام بعد انتهاء تاريخ استحقاق أو اكتمال المشروع قبل نقله للأرشيف التلقائي.',
+                'options' => [
+                    ['label' => 'فوراً (0 يوم)', 'value' => 0],
+                    ['label' => '7 أيام (أسبوع)', 'value' => 7],
+                    ['label' => '14 يوماً (أسبوعين)', 'value' => 14],
+                    ['label' => '30 يوماً (شهر)', 'value' => 30],
+                ],
+                'sort_order' => 64,
+            ],
+            [
+                'key' => 'auto_archive_plans_days',
+                'value' => '14',
+                'group' => 'storage',
+                'type' => 'number',
+                'name_ar' => 'مهلة أرشفة خطط المحتوى تلقائياً (بالأيام)',
+                'description_ar' => 'عدد الأيام بعد انتهاء شهر الخطة أو تاريخ نهايتها قبل نقلها للأرشيف التلقائي.',
+                'options' => [
+                    ['label' => 'فوراً (0 يوم)', 'value' => 0],
+                    ['label' => '7 أيام (أسبوع)', 'value' => 7],
+                    ['label' => '14 يوماً (أسبوعين)', 'value' => 14],
+                    ['label' => '30 يوماً (شهر)', 'value' => 30],
+                ],
+                'sort_order' => 65,
+            ],
+            [
+                'key' => 'auto_archive_posts_days',
+                'value' => '14',
+                'group' => 'storage',
+                'type' => 'number',
+                'name_ar' => 'مهلة أرشفة جداول المنشورات تلقائياً (بالأيام)',
+                'description_ar' => 'عدد الأيام بعد تاريخ نشر المنشور (Post Date) قبل نقله تلقائياً إلى الأرشيف.',
+                'options' => [
+                    ['label' => '7 أيام (أسبوع)', 'value' => 7],
+                    ['label' => '14 يوماً (أسبوعين)', 'value' => 14],
+                    ['label' => '30 يوماً (شهر)', 'value' => 30],
+                    ['label' => '60 يوماً (شهرين)', 'value' => 60],
+                ],
+                'sort_order' => 66,
+            ],
+            [
+                'key' => 'auto_archive_quick_tasks_days',
+                'value' => '7',
+                'group' => 'storage',
+                'type' => 'number',
+                'name_ar' => 'مهلة أرشفة المهام السريعة تلقائياً (بالأيام)',
+                'description_ar' => 'عدد الأيام بعد اكتمال المهمة السريعة أو مرور تاريخها قبل نقلها تلقائياً إلى الأرشيف.',
+                'options' => [
+                    ['label' => '3 أيام', 'value' => 3],
+                    ['label' => '7 أيام (أسبوع)', 'value' => 7],
+                    ['label' => '14 يوماً (أسبوعين)', 'value' => 14],
+                    ['label' => '30 يوماً (شهر)', 'value' => 30],
+                ],
+                'sort_order' => 67,
+            ],
         ];
 
         foreach ($settings as $item) {

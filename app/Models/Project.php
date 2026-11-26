@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Traits\Archivable;
 use Illuminate\Database\Eloquent\Model;
 use Spatie\Activitylog\LogOptions;
 use Spatie\Activitylog\Traits\LogsActivity;
@@ -9,7 +10,7 @@ use Illuminate\Database\Eloquent\SoftDeletes;
 
 class Project extends Model
 {
-    use LogsActivity, SoftDeletes;
+    use LogsActivity, SoftDeletes, Archivable;
 
     protected $fillable = [
         'name',
@@ -57,6 +58,15 @@ class Project extends Model
      */
     public function getProgressAttribute()
     {
+        if (array_key_exists('tasks_count', $this->attributes) && array_key_exists('completed_tasks_count', $this->attributes)) {
+            $totalTasks = (int) $this->attributes['tasks_count'];
+            if ($totalTasks === 0) {
+                return 0;
+            }
+
+            return round(((int) $this->attributes['completed_tasks_count'] / $totalTasks) * 100);
+        }
+
         // استخدام العلاقات المحملة لمنع مشكلة (N+1 Query Problem)
         if ($this->relationLoaded('tasks')) {
             $totalTasks = $this->tasks->count();

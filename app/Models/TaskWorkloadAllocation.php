@@ -18,8 +18,11 @@ class TaskWorkloadAllocation extends Model
         'work_date',
         'allocated_hours',
         'is_shifted',
+        'shift_source', // manual, auto
         'shifted_from_date',
-        'shift_reason'
+        'shift_reason',
+        'cascade_source_type',
+        'cascade_source_id',
     ];
 
     protected $casts = [

@@ -24,7 +24,8 @@ class DashboardController extends Controller
         $endOfMonth = $now->copy()->endOfMonth();
 
         // 1. إحصائيات مهام المشاريع (Tasks Stats)
-        $taskStats = Task::where('assigned_to', $user->id)
+        $taskStats = Task::whereProjectActive()
+            ->where('assigned_to', $user->id)
             ->selectRaw('COUNT(*) as total')
             ->selectRaw('SUM(CASE WHEN status = "completed" THEN 1 ELSE 0 END) as completed')
             ->selectRaw('SUM(CASE WHEN status IN ("todo", "in_progress", "in_review") THEN 1 ELSE 0 END) as pending')
@@ -32,7 +33,8 @@ class DashboardController extends Controller
             ->first();
 
         // 2. إحصائيات منشورات الخطط (Posts Stats)
-        $postStats = PlanPost::where(function($q) use ($user) {
+        $postStats = PlanPost::operationalActive()
+            ->where(function($q) use ($user) {
             $q->where('designer_id', $user->id)
                 ->orWhereJsonContains('reviewer_ids', $user->id)
                 ->orWhereJsonContains('reviewer_ids', (string)$user->id);
@@ -44,7 +46,8 @@ class DashboardController extends Controller
             ->first();
 
         // 3. إحصائيات المهام السريعة (Quick Tasks Stats) - الجديد
-        $quickTaskStats = QuickTask::where('assigned_to', $user->id)
+        $quickTaskStats = QuickTask::active()
+            ->where('assigned_to', $user->id)
             ->selectRaw('COUNT(*) as total')
             ->selectRaw('SUM(CASE WHEN status = "completed" THEN 1 ELSE 0 END) as completed')
             ->selectRaw('SUM(CASE WHEN status != "completed" THEN 1 ELSE 0 END) as pending')
@@ -52,7 +55,8 @@ class DashboardController extends Controller
             ->first();
 
         // 4. أداء الشهر الحالي للمهام (Tasks KPI)
-        $monthTaskStats = Task::where('assigned_to', $user->id)
+        $monthTaskStats = Task::whereProjectActive()
+            ->where('assigned_to', $user->id)
             ->whereBetween('created_at', [$startOfMonth, $endOfMonth])
             ->selectRaw('COUNT(*) as total')
             ->selectRaw('SUM(CASE WHEN status = "completed" THEN 1 ELSE 0 END) as completed')
@@ -63,7 +67,8 @@ class DashboardController extends Controller
             : 0;
 
         // 5. أداء الشهر الحالي للمنشورات (Posts KPI)
-        $monthPostStats = PlanPost::where(function($q) use ($user) {
+        $monthPostStats = PlanPost::operationalActive()
+            ->where(function($q) use ($user) {
             $q->where('designer_id', $user->id)
                 ->orWhereJsonContains('reviewer_ids', $user->id)
                 ->orWhereJsonContains('reviewer_ids', (string)$user->id);
@@ -78,7 +83,8 @@ class DashboardController extends Controller
             : 0;
 
         // 6. أداء الشهر الحالي للمهام السريعة (Quick Tasks KPI) - الجديد
-        $monthQuickTaskStats = QuickTask::where('assigned_to', $user->id)
+        $monthQuickTaskStats = QuickTask::active()
+            ->where('assigned_to', $user->id)
             ->whereBetween('created_at', [$startOfMonth, $endOfMonth])
             ->selectRaw('COUNT(*) as total')
             ->selectRaw('SUM(CASE WHEN status = "completed" THEN 1 ELSE 0 END) as completed')
@@ -89,25 +95,34 @@ class DashboardController extends Controller
             : 0;
 
         // 7. عدد الخطط المشارك بها
-        $totalPlans = ContentPlan::whereHas('users', function ($q) use ($user) {
-            $q->where('users.id', $user->id);
-        })->orWhereHas('posts', function ($q) use ($user) {
-            $q->where('designer_id', $user->id)
-                ->orWhereJsonContains('reviewer_ids', $user->id)
-                ->orWhereJsonContains('reviewer_ids', (string)$user->id);
-        })->count();
+        $totalPlans = ContentPlan::active()
+            ->where(function ($outer) use ($user) {
+                $outer->whereHas('users', function ($q) use ($user) {
+                    $q->where('users.id', $user->id);
+                })->orWhereHas('posts', function ($q) use ($user) {
+                    $q->where('designer_id', $user->id)
+                        ->orWhereJsonContains('reviewer_ids', $user->id)
+                        ->orWhereJsonContains('reviewer_ids', (string)$user->id);
+                });
+            })
+            ->count();
 
         // 8. الأولويات العاجلة: مهام
-        $upcomingTasks = Task::with('project:id,name')
+        $upcomingTasks = Task::whereProjectActive()
+            ->select(['id', 'project_id', 'title', 'status', 'due_date', 'created_at'])
+            ->with('project:id,name')
             ->where('assigned_to', $user->id)
             ->where('status', '!=', 'completed')
             ->whereNotNull('due_date')
             ->orderBy('due_date', 'asc')
             ->take(5)
-            ->get();
+            ->get()
+            ->each(fn ($task) => $task->project?->makeHidden('progress'));
 
         // 9. الأولويات العاجلة: منشورات
-        $upcomingPosts = PlanPost::with(['plan:id,client_id', 'plan.client:id,name'])
+        $upcomingPosts = PlanPost::operationalActive()
+            ->select(['id', 'content_plan_id', 'post_type', 'publishing_platform', 'detailed_idea', 'deadline', 'created_at'])
+            ->with(['plan:id,client_id', 'plan.client:id,name'])
             ->where(function($q) use ($user) {
                 $q->where('designer_id', $user->id)
                     ->orWhereJsonContains('reviewer_ids', $user->id)
@@ -117,10 +132,13 @@ class DashboardController extends Controller
             ->whereNotNull('deadline')
             ->orderBy('deadline', 'asc')
             ->take(5)
-            ->get();
+            ->get()
+            ->each(fn ($post) => $post->plan?->client?->makeHidden('logo_url'));
 
         // 10. الأولويات العاجلة: مهام سريعة - الجديد
-        $upcomingQuickTasks = QuickTask::with('creator:id,name') // جلب اسم المدير الذي أنشأ المهمة
+        $upcomingQuickTasks = QuickTask::active()
+            ->select(['id', 'created_by', 'title', 'status', 'deadline', 'created_at'])
+            ->with('creator:id,name') // جلب اسم المدير الذي أنشأ المهمة
             ->where('assigned_to', $user->id)
             ->where('status', '!=', 'completed')
             ->whereNotNull('deadline')

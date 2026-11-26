@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Traits\Archivable;
 use Carbon\CarbonPeriod;
 use Illuminate\Database\Eloquent\Model;
 use Spatie\Activitylog\LogOptions;
@@ -17,7 +18,7 @@ class ContentPlan extends Model
         return !is_null($this->client_approved_at);
     }
 
-    use LogsActivity, SoftDeletes;
+    use LogsActivity, SoftDeletes, Archivable;
     protected $fillable = [
         'name', // إضافة الاسم هنا
         'client_id',

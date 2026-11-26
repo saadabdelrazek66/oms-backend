@@ -79,7 +79,7 @@ class ManagerDashboardController extends Controller
         $endDate = $horizon['end_date'];
 
         // 1. إحصائيات المشاريع
-        $projectQuery = Project::query();
+        $projectQuery = Project::active();
         if ($startDate && $endDate) {
             $projectQuery->where(function($q) use ($startDate, $endDate) {
                 $q->whereBetween('created_at', [$startDate, $endDate])
@@ -99,7 +99,7 @@ class ManagerDashboardController extends Controller
         ')->first();
 
         // 2. إحصائيات خطط المحتوى التفصيلية
-        $planQuery = ContentPlan::query();
+        $planQuery = ContentPlan::active();
         if ($startDate && $endDate) {
             $planQuery->where(function($q) use ($startDate, $endDate) {
                 $q->whereBetween('created_at', [$startDate, $endDate])
@@ -119,7 +119,7 @@ class ManagerDashboardController extends Controller
         ')->first();
 
         // 3. إحصائيات المهام الشاملة
-        $taskQuery = Task::query();
+        $taskQuery = Task::whereProjectActive();
         if ($startDate && $endDate) {
             $taskQuery->where(function($q) use ($startDate, $endDate) {
                 $q->whereBetween('due_date', [$startDate, $endDate])
@@ -135,7 +135,7 @@ class ManagerDashboardController extends Controller
         ', [$now])->first();
 
         // 4. إحصائيات المنشورات
-        $postQuery = PlanPost::query();
+        $postQuery = PlanPost::operationalActive();
         if ($startDate && $endDate) {
             $postQuery->where(function($q) use ($startDate, $endDate) {
                 $q->whereBetween('target_date', [$startDate, $endDate])
@@ -155,13 +155,13 @@ class ManagerDashboardController extends Controller
 
         // 5. مركز قرارات واعتمادات المدير (Executive Action Hub)
         // أ. خطط المحتوى التي أصبحت under_review وبانتظار اعتماد المدير
-        $plansAwaitingApprovalQuery = ContentPlan::with(['client:id,name,logo'])
+        $plansAwaitingApprovalQuery = ContentPlan::active()->with(['client:id,name,logo'])
             ->withCount('posts')
             ->where('status', 'under_review');
         $allPlansUnderReviewCount = (clone $plansAwaitingApprovalQuery)->count();
 
         // ب. المنشورات المرفوضة التي أعاد المصممون رفعها للمراجعة، أو معتمدة من القسم وبانتظار اعتماد المدير
-        $postsAwaitingManagerQuery = PlanPost::with([
+        $postsAwaitingManagerQuery = PlanPost::operationalActive()->with([
                 'designer:id,name',
                 'plan:id,name,client_id',
                 'plan.client:id,name'
@@ -176,7 +176,7 @@ class ManagerDashboardController extends Controller
         $allPostsAwaitingManagerCount = (clone $postsAwaitingManagerQuery)->count();
 
         // ج. المهام السريعة المسلمة (under_review / pending_review) مع الصوت والتفاصيل
-        $quickTasksAwaitingReviewQuery = QuickTask::with([
+        $quickTasksAwaitingReviewQuery = QuickTask::active()->with([
                 'assignee:id,name,phone',
                 'feedbackLogs' => fn($q) => $q->latest()->limit(1)
             ])
@@ -348,20 +348,20 @@ class ManagerDashboardController extends Controller
 
         if ($startDate && $endDate) {
             $userQuery->withCount([
-                'assignedTasks as total_tasks' => fn($q) => $q->where(fn($sq) => $sq->whereBetween('due_date', [$startDate, $endDate])->orWhere(fn($ssq) => $ssq->whereNull('due_date')->whereBetween('created_at', [$startDate, $endDate]))),
-                'assignedTasks as completed_tasks' => fn($q) => $q->where('status', 'completed')->where(fn($sq) => $sq->whereBetween('due_date', [$startDate, $endDate])->orWhere(fn($ssq) => $ssq->whereNull('due_date')->whereBetween('created_at', [$startDate, $endDate]))),
-                'assignedTasks as overdue_tasks' => fn($q) => $q->where('status', '!=', 'completed')->whereNotNull('due_date')->where('due_date', '<', $now)->where('due_date', '>=', $startDate),
-                'assignedTasks as pending_tasks' => fn($q) => $q->where('status', '!=', 'completed')->where(function($sq) use ($now, $startDate, $endDate) {
+                'assignedTasks as total_tasks' => fn($q) => $q->whereProjectActive()->where(fn($sq) => $sq->whereBetween('due_date', [$startDate, $endDate])->orWhere(fn($ssq) => $ssq->whereNull('due_date')->whereBetween('created_at', [$startDate, $endDate]))),
+                'assignedTasks as completed_tasks' => fn($q) => $q->whereProjectActive()->where('status', 'completed')->where(fn($sq) => $sq->whereBetween('due_date', [$startDate, $endDate])->orWhere(fn($ssq) => $ssq->whereNull('due_date')->whereBetween('created_at', [$startDate, $endDate]))),
+                'assignedTasks as overdue_tasks' => fn($q) => $q->whereProjectActive()->where('status', '!=', 'completed')->whereNotNull('due_date')->where('due_date', '<', $now)->where('due_date', '>=', $startDate),
+                'assignedTasks as pending_tasks' => fn($q) => $q->whereProjectActive()->where('status', '!=', 'completed')->where(function($sq) use ($now, $startDate, $endDate) {
                     $sq->where(fn($sub) => $sub->whereNull('due_date')->whereBetween('created_at', [$startDate, $endDate]))
                        ->orWhere(fn($sub) => $sub->where('due_date', '>=', $now)->where('due_date', '<=', $endDate));
                 }),
             ]);
         } else {
             $userQuery->withCount([
-                'assignedTasks as total_tasks',
-                'assignedTasks as completed_tasks' => fn($q) => $q->where('status', 'completed'),
-                'assignedTasks as overdue_tasks' => fn($q) => $q->where('status', '!=', 'completed')->whereNotNull('due_date')->where('due_date', '<', $now),
-                'assignedTasks as pending_tasks' => fn($q) => $q->where('status', '!=', 'completed')->where(function($sq) use ($now) {
+                'assignedTasks as total_tasks' => fn($q) => $q->whereProjectActive(),
+                'assignedTasks as completed_tasks' => fn($q) => $q->whereProjectActive()->where('status', 'completed'),
+                'assignedTasks as overdue_tasks' => fn($q) => $q->whereProjectActive()->where('status', '!=', 'completed')->whereNotNull('due_date')->where('due_date', '<', $now),
+                'assignedTasks as pending_tasks' => fn($q) => $q->whereProjectActive()->where('status', '!=', 'completed')->where(function($sq) use ($now) {
                     $sq->whereNull('due_date')->orWhere('due_date', '>=', $now);
                 }),
             ]);
@@ -370,7 +370,7 @@ class ManagerDashboardController extends Controller
         $users = $userQuery->get()->map(function ($user) use ($now, $startDate, $endDate) {
 
             // 2. إحصائيات المنشورات كـ (منفذ / مصمم)
-            $execQuery = PlanPost::where('designer_id', $user->id);
+            $execQuery = PlanPost::operationalActive()->where('designer_id', $user->id);
             if ($startDate && $endDate) {
                 $execQuery->where(fn($q) => $q->whereBetween('target_date', [$startDate, $endDate])->orWhere(fn($sq) => $sq->whereNull('target_date')->whereBetween('deadline', [$startDate, $endDate])));
             }
@@ -382,7 +382,7 @@ class ManagerDashboardController extends Controller
             ', [$now, $now])->first();
 
             // 3. إحصائيات المنشورات كـ (مراجع)
-            $revQuery = PlanPost::where(function($q) use ($user) {
+            $revQuery = PlanPost::operationalActive()->where(function($q) use ($user) {
                 $q->whereJsonContains('reviewer_ids', $user->id)
                     ->orWhereJsonContains('reviewer_ids', (string)$user->id);
             });
@@ -491,7 +491,7 @@ class ManagerDashboardController extends Controller
         if ($type === 'overdue_tasks') {
             $title = 'المهام المتأخرة عن موعد التسليم';
             $icon = '🚨';
-            $taskQuery = Task::with([
+            $taskQuery = Task::whereProjectActive()->with([
                 'project:id,name',
                 'assignee:id,name,phone,job_title',
                 'creator:id,name'
@@ -535,7 +535,7 @@ class ManagerDashboardController extends Controller
         } elseif ($type === 'overdue_posts') {
             $title = 'المنشورات المتأخرة عن موعد التسليم';
             $icon = '⏳';
-            $postQuery = PlanPost::with([
+            $postQuery = PlanPost::operationalActive()->with([
                 'plan:id,plan_type,client_id',
                 'plan.client:id,name',
                 'designer:id,name,phone,job_title',
@@ -579,7 +579,7 @@ class ManagerDashboardController extends Controller
         } elseif ($type === 'rejected_posts') {
             $title = 'المنشورات المرفوضة في المراجعة';
             $icon = '❌';
-            $postQuery = PlanPost::with([
+            $postQuery = PlanPost::operationalActive()->with([
                 'plan:id,plan_type,client_id',
                 'plan.client:id,name',
                 'designer:id,name,phone,job_title',

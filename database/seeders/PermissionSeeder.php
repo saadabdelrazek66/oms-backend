@@ -505,5 +505,8 @@ class PermissionSeeder extends Seeder
                 $perm
             );
         }
+
+        $this->call(\App\Modules\Subscriptions\Database\Seeders\SubscriptionPermissionSeeder::class);
+        $this->call(\App\Modules\Archive\Database\Seeders\ArchivePermissionSeeder::class);
     }
 }

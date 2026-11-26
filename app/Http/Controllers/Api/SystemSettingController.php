@@ -145,6 +145,8 @@ class SystemSettingController extends Controller
             'default_daily_hours' => (float) ($all['default_daily_hours'] ?? 8.0),
             'overload_threshold_percentage' => (int) ($all['overload_threshold_percentage'] ?? 100),
             'root_drive_archive_folder' => $all['root_drive_archive_folder'] ?? '',
+            'auto_archive_enabled' => (bool) ($all['auto_archive_enabled'] ?? true),
+            'auto_archive_require_completed' => (bool) ($all['auto_archive_require_completed'] ?? true),
             'strict_drive_validation' => (bool) ($all['strict_drive_validation'] ?? true),
             'auto_lock_on_approval' => (bool) ($all['auto_lock_on_approval'] ?? true),
             'week_start_day' => $all['week_start_day'] ?? 'saturday',

@@ -3,6 +3,8 @@
 namespace App\Modules\Finance\Controllers;
 
 use App\Http\Controllers\Controller;
+use App\Models\Client;
+use App\Models\User;
 use App\Modules\Finance\Models\FinancialAccount;
 use App\Modules\Finance\Models\FinancialTransaction;
 use App\Modules\Finance\Requests\FilterTransactionRequest;
@@ -12,6 +14,7 @@ use App\Modules\Finance\Requests\VoidTransactionRequest;
 use App\Modules\Finance\Resources\FinancialTransactionResource;
 use App\Modules\Finance\Services\TransactionService;
 use App\Traits\ApiResponseTrait;
+use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -31,7 +34,18 @@ class FinancialTransactionController extends Controller
      */
     public function index(FilterTransactionRequest $request): JsonResponse
     {
-        $query = FinancialTransaction::with(['account', 'category', 'entity', 'creator', 'voidedBy'])
+        $query = FinancialTransaction::with([
+            'account:id,name,type,currency',
+            'category:id,name,slug,type,icon,color',
+            'entity' => function (MorphTo $morphTo) {
+                $morphTo->constrain([
+                    User::class => fn ($q) => $q->select(['id', 'name', 'email', 'phone']),
+                    Client::class => fn ($q) => $q->select(['id', 'name']),
+                ]);
+            },
+            'creator:id,name',
+            'voidedBy:id,name',
+        ])
             ->latest('transaction_date')
             ->latest('id');
 
@@ -93,7 +107,7 @@ class FinancialTransactionController extends Controller
                 $q->where('transaction_number', 'like', "%{$search}%")
                   ->orWhere('reference_number', 'like', "%{$search}%")
                   ->orWhere('beneficiary_name', 'like', "%{$search}%")
-                  ->orWhere('notes', 'like', "%{$search}%");
+                  ->orWhere('description', 'like', "%{$search}%");
             });
         }
 
@@ -110,7 +124,7 @@ class FinancialTransactionController extends Controller
 
         $selectedAccountName = null;
         if ($request->filled('account_id')) {
-            $acc = FinancialAccount::find($request->input('account_id'));
+            $acc = FinancialAccount::find($request->input('account_id'), ['id', 'name', 'current_balance']);
             $liquidity = $acc ? (string) $acc->current_balance : '0.00';
             $selectedAccountName = $acc ? $acc->name : null;
         } else {
@@ -118,7 +132,33 @@ class FinancialTransactionController extends Controller
         }
 
         $perPage = min((int) $request->input('per_page', 25), 100);
-        $transactions = $query->paginate($perPage);
+        $transactions = $query->paginate($perPage, [
+            'id',
+            'transaction_number',
+            'account_id',
+            'category_id',
+            'type',
+            'amount',
+            'currency',
+            'amount_in_base_currency',
+            'payment_method',
+            'transaction_date',
+            'status',
+            'reference_number',
+            'description',
+            'attachment_path',
+            'entity_type',
+            'entity_id',
+            'beneficiary_name',
+            'revenue_nature',
+            'salary_month',
+            'voided_at',
+            'void_reason',
+            'created_by',
+            'voided_by',
+            'created_at',
+            'updated_at',
+        ]);
 
         $responseData = FinancialTransactionResource::collection($transactions)->response()->getData(true);
         $responseData['summary'] = [

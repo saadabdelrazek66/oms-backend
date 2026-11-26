@@ -33,8 +33,6 @@ class User extends Authenticatable
      *
      * @return array<string, string>
      */
-    protected $appends = ['permission_codes'];
-
     protected function casts(): array
     {
         return [

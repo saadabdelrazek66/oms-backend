@@ -16,6 +16,71 @@ class WorkloadController extends Controller
         $this->workloadService = $workloadService;
     }
 
+    protected function canManageTeamWorkload($user): bool
+    {
+        return $user && ($user->isManager() || $user->hasPermission('workload.manage'));
+    }
+
+    protected function resolveTaskOwnerId($item, string $taskType): int
+    {
+        if (!$item) {
+            return 0;
+        }
+        return match ($taskType) {
+            'plan_post' => (int) ($item->designer_id ?? 0),
+            'task', 'quick_task' => (int) ($item->assigned_to ?? 0),
+            default => 0,
+        };
+    }
+
+    /**
+     * التحقق من وجود المهمة وملكيتها للموظف المستهدف وصلاحية المستخدم
+     */
+    protected function authorizeTaskWorkloadAccess(Request $request, string $taskType, int $taskId, int $targetUserId)
+    {
+        $currentUser = auth()->user();
+        $canManage = $this->canManageTeamWorkload($currentUser);
+
+        if (!$canManage && $request->filled('user_id') && (int) $request->input('user_id') !== (int) $currentUser->id) {
+            return response()->json([
+                'success' => false,
+                'message' => 'غير مصرح لك بإدارة ساعات موظف آخر.',
+            ], 403);
+        }
+
+        $item = $this->workloadService->findTaskItem($taskType, $taskId);
+        if (!$item) {
+            return response()->json([
+                'success' => false,
+                'message' => 'المهمة المطلوبة غير موجودة.',
+            ], 404);
+        }
+
+        $taskOwnerId = $this->resolveTaskOwnerId($item, $taskType);
+        if ($taskOwnerId <= 0) {
+            return response()->json([
+                'success' => false,
+                'message' => 'لا يمكن ترحيل ساعات مهمة غير مسندة لموظف محدد.',
+            ], 422);
+        }
+
+        if (!$canManage && $taskOwnerId !== (int) $currentUser->id) {
+            return response()->json([
+                'success' => false,
+                'message' => 'غير مصرح لك بتعديل ساعات مهمة مسندة لموظف آخر.',
+            ], 403);
+        }
+
+        if ($taskOwnerId !== $targetUserId) {
+            return response()->json([
+                'success' => false,
+                'message' => 'المهمة المحددة غير مسندة للموظف المختار.',
+            ], 422);
+        }
+
+        return null;
+    }
+
     /**
      * جلب سعة العمل اليومية لموظف محدد
      */
@@ -29,7 +94,7 @@ class WorkloadController extends Controller
         $currentUser = auth()->user();
         $targetUserId = $request->input('user_id');
 
-        if (!$targetUserId || $currentUser->role->value !== 'manager') {
+        if (!$targetUserId || !$this->canManageTeamWorkload($currentUser)) {
             $targetUserId = $currentUser->id;
         }
 
@@ -54,22 +119,17 @@ class WorkloadController extends Controller
         ]);
 
         $currentUser = auth()->user();
-        $isManager = $currentUser && (
-            $currentUser->role === \App\Enums\Role::MANAGER ||
-            (is_object($currentUser->role) && $currentUser->role->value === 'manager') ||
-            $currentUser->role === 'manager'
-        );
-
+        $canManage = $this->canManageTeamWorkload($currentUser);
         $targetUserId = $request->input('user_id');
 
-        // إذا لم يكن مديراً، يتم إجباره على رؤية مهامه هو فقط
-        if (!$isManager || !$targetUserId) {
+        // إذا لم يكن مديراً أو يملك صلاحية الإدارة، يتم إجباره على رؤية مهامه هو فقط
+        if (!$canManage || !$targetUserId) {
             $targetUserId = $currentUser->id;
         }
 
         $dateString = $request->input('date') ? Carbon::parse($request->input('date'))->toDateString() : Carbon::today()->toDateString();
 
-        $data = $this->workloadService->getTodayTimelineBoard((int) $targetUserId, $dateString, $isManager);
+        $data = $this->workloadService->getTodayTimelineBoard((int) $targetUserId, $dateString, $canManage);
 
         return response()->json([
             'success' => true,
@@ -90,7 +150,7 @@ class WorkloadController extends Controller
         $currentUser = auth()->user();
         $targetUserId = $request->input('user_id');
 
-        if (!$targetUserId || $currentUser->role->value !== 'manager') {
+        if (!$targetUserId || !$this->canManageTeamWorkload($currentUser)) {
             $targetUserId = $currentUser->id;
         }
 
@@ -124,19 +184,31 @@ class WorkloadController extends Controller
      */
     public function triggerAutoCascade(Request $request)
     {
+        $currentUser = auth()->user();
+        if (!$this->canManageTeamWorkload($currentUser)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'غير مصرح لك بتشغيل معالج الترحيل التلقائي.',
+            ], 403);
+        }
+
         $request->validate([
             'user_id' => 'required|exists:users,id',
             'date' => 'required|date',
-            'urgent_id' => 'required',
+            'urgent_id' => 'required|integer',
             'urgent_type' => 'required|in:plan_post,task,quick_task',
             'urgent_title' => 'required|string',
         ]);
 
         $userId = (int) $request->input('user_id');
         $startDate = Carbon::parse($request->input('date'));
-        $urgentId = $request->input('urgent_id');
+        $urgentId = (int) $request->input('urgent_id');
         $urgentTitle = $request->input('urgent_title');
         $urgentType = $request->input('urgent_type');
+
+        if ($authError = $this->authorizeTaskWorkloadAccess($request, $urgentType, $urgentId, $userId)) {
+            return $authError;
+        }
 
         $result = $this->workloadService->autoCascadeWorkload($userId, $startDate, $urgentId, $urgentTitle, $urgentType);
         $displaced = isset($result['displaced_items']) ? $result['displaced_items'] : (is_array($result) ? $result : []);
@@ -158,17 +230,31 @@ class WorkloadController extends Controller
      */
     public function triggerAutoRollback(Request $request)
     {
+        $currentUser = auth()->user();
+        if (!$this->canManageTeamWorkload($currentUser)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'غير مصرح لك بتشغيل معالج الإرجاع التلقائي.',
+            ], 403);
+        }
+
         $request->validate([
             'user_id' => 'required|exists:users,id',
-            'urgent_id' => 'nullable',
+            'urgent_id' => 'nullable|integer',
             'urgent_title' => 'nullable|string',
             'urgent_type' => 'nullable|in:plan_post,task,quick_task',
         ]);
 
         $userId = (int) $request->input('user_id');
         $urgentId = $request->input('urgent_id');
-        $urgentTitle = $request->input('urgent_title');
+        $urgentTitle = $request->input('urgent_title') ?? '';
         $urgentType = $request->input('urgent_type');
+
+        if ($urgentId && $urgentType) {
+            if ($authError = $this->authorizeTaskWorkloadAccess($request, $urgentType, (int) $urgentId, $userId)) {
+                return $authError;
+            }
+        }
 
         $result = $this->workloadService->autoRollbackWorkload($userId, $urgentId, $urgentTitle, $urgentType);
         $rolledBack = $result['rolled_back_items'] ?? [];
@@ -200,15 +286,23 @@ class WorkloadController extends Controller
 
         $currentUser = auth()->user();
         $targetUserId = $request->input('user_id');
-        if (!$targetUserId || $currentUser->role->value !== 'manager') {
+        if (!$targetUserId || !$this->canManageTeamWorkload($currentUser)) {
             $targetUserId = $currentUser->id;
+        }
+
+        $taskType = $request->input('task_type');
+        $taskId = (int) $request->input('task_id');
+        $targetUserId = (int) $targetUserId;
+
+        if ($authError = $this->authorizeTaskWorkloadAccess($request, $taskType, $taskId, $targetUserId)) {
+            return $authError;
         }
 
         try {
             $result = $this->workloadService->shiftTaskHours(
-                (int) $targetUserId,
-                $request->input('task_type'),
-                (int) $request->input('task_id'),
+                $targetUserId,
+                $taskType,
+                $taskId,
                 (float) $request->input('hours'),
                 $request->input('from_date'),
                 $request->input('to_date'),
@@ -242,15 +336,23 @@ class WorkloadController extends Controller
 
         $currentUser = auth()->user();
         $targetUserId = $request->input('user_id');
-        if (!$targetUserId || $currentUser->role->value !== 'manager') {
+        if (!$targetUserId || !$this->canManageTeamWorkload($currentUser)) {
             $targetUserId = $currentUser->id;
+        }
+
+        $taskType = $request->input('task_type');
+        $taskId = (int) $request->input('task_id');
+        $targetUserId = (int) $targetUserId;
+
+        if ($authError = $this->authorizeTaskWorkloadAccess($request, $taskType, $taskId, $targetUserId)) {
+            return $authError;
         }
 
         try {
             $result = $this->workloadService->restoreShiftedHours(
-                (int) $targetUserId,
-                $request->input('task_type'),
-                (int) $request->input('task_id'),
+                $targetUserId,
+                $taskType,
+                $taskId,
                 $request->input('target_date')
             );
 

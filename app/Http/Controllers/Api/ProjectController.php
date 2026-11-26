@@ -15,13 +15,17 @@ class ProjectController extends Controller
     {
         $user = auth()->user();
 
-        if ($user->role->value === 'manager') {
-            // المدير يرى كل المشاريع
-            $projects = Project::with(['departments', 'users'])->orderBy('created_at', 'desc')->get();
-        } else {
-            // الموظف يرى فقط المشاريع المصرح له بها
-            $projects = $user->projects()->with(['departments', 'users'])->orderBy('created_at', 'desc')->get();
-        }
+        // المدير يرى كل المشاريع النشطة، والموظف يرى فقط المشاريع النشطة المصرح له بها
+        $query = $user->role->value === 'manager'
+            ? Project::active()
+            : $user->projects()->whereNull('projects.archived_at');
+
+        $projects = $query
+            ->with(['departments:id,name', 'users:id,name,job_title'])
+            ->withCount($this->progressCountDefinitions())
+            ->orderBy('created_at', 'desc')
+            ->get()
+            ->each->makeHidden(['tasks_count', 'completed_tasks_count']);
 
         return response()->json(['data' => $projects]);
     }
@@ -46,7 +50,7 @@ class ProjectController extends Controller
 
         return response()->json([
             'message' => 'تم إنشاء المشروع بنجاح.',
-            'data' => $project->load(['departments', 'users'])
+            'data' => $this->loadProjectDetails($project),
         ], 201);
     }
 
@@ -56,13 +60,29 @@ class ProjectController extends Controller
         $user = auth()->user();
 
         // حماية: إذا كان موظفاً ولم يكن ضمن أعضاء المشروع، يُمنع من الدخول
-        if ($user->role->value !== 'manager' && !$project->users->contains($user->id)) {
+        if ($user->role->value !== 'manager' && !$project->users()->where('users.id', $user->id)->exists()) {
             return response()->json(['message' => 'غير مصرح لك بالوصول لهذا المشروع.'], 403);
         }
 
         return response()->json([
-            'data' => $project->load(['departments', 'users'])
+            'data' => $this->loadProjectDetails($project),
         ]);
+    }
+
+    private function progressCountDefinitions(): array
+    {
+        return [
+            'tasks',
+            'tasks as completed_tasks_count' => fn ($query) => $query->where('status', 'completed'),
+        ];
+    }
+
+    private function loadProjectDetails(Project $project): Project
+    {
+        $project->load(['departments:id,name', 'users:id,name,job_title,work_type,default_task_rate']);
+        $project->loadCount($this->progressCountDefinitions());
+
+        return $project->makeHidden(['tasks_count', 'completed_tasks_count']);
     }
 
     // تحديث المشروع (الصلاحيات والـ Validation في UpdateProjectRequest)
@@ -81,7 +101,7 @@ class ProjectController extends Controller
 
         return response()->json([
             'message' => 'تم تحديث المشروع بنجاح.',
-            'data' => $project->load(['departments', 'users'])
+            'data' => $this->loadProjectDetails($project),
         ]);
     }
 
