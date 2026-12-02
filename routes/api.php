@@ -125,6 +125,9 @@ Route::middleware(['auth:sanctum'])->group(function () {
         Route::post('setup-pin', [App\Http\Controllers\Api\ClientVaultController::class, 'setupPin'])->middleware('permission:vault.manage');
         Route::post('verify-pin', [App\Http\Controllers\Api\ClientVaultController::class, 'verifyPin'])->middleware('permission:vault.view');
 
+        Route::get('platforms', [App\Http\Controllers\Api\ClientVaultController::class, 'platforms'])->middleware('permission:vault.view');
+        Route::post('platforms', [App\Http\Controllers\Api\ClientVaultController::class, 'storePlatform'])->middleware('permission:vault.manage');
+
         Route::get('clients', [App\Http\Controllers\Api\ClientVaultController::class, 'index'])->middleware('permission:vault.view');
         Route::post('clients/{client}/credentials', [App\Http\Controllers\Api\ClientVaultController::class, 'store'])->middleware('permission:vault.manage');
         Route::put('credentials/{credential}', [App\Http\Controllers\Api\ClientVaultController::class, 'update'])->middleware('permission:vault.manage');

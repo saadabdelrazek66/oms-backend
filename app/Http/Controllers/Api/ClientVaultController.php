@@ -7,6 +7,7 @@ use App\Http\Requests\ClientCredentialRequest;
 use App\Models\Client;
 use App\Models\ClientCredential;
 use App\Models\User;
+use App\Models\VaultPlatform;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 
@@ -81,7 +82,7 @@ class ClientVaultController extends Controller
     public function index(Request $request)
     {
         $this->ensureVaultUnlocked($request);
-        $clients = Client::select(['id', 'name', 'logo'])
+        $clients = Client::select(['id', 'name', 'logo', 'phones', 'emails'])
             ->with('credentials:id,client_id,platform,login_url,username,password,two_factor_notes')
             ->get();
         $jsonData = json_encode($clients);
@@ -101,6 +102,80 @@ class ClientVaultController extends Controller
         ]);
     }
 
+    // 4b. جلب قائمة المنصات المتاحة مع ضمان تهيئة القائمة الافتراضية
+    public function platforms(Request $request)
+    {
+        if (!$request->user()->isManager() && !$request->user()->hasPermission('vault.view') && !$request->user()->hasPermission('vault.manage')) {
+            return response()->json(['message' => 'غير مصرح لك بالوصول لخزنة العملاء.'], 403);
+        }
+
+        if (VaultPlatform::count() === 0) {
+            VaultPlatform::syncDefaultsAndExisting();
+        }
+
+        $platforms = VaultPlatform::where('is_active', true)
+            ->orderBy('sort_order')
+            ->orderBy('name')
+            ->get(['id', 'name', 'category']);
+
+        return response()->json([
+            'data' => $platforms,
+        ]);
+    }
+
+    // 4c. إضافة منصة جديدة مخصصة إلى القائمة
+    public function storePlatform(Request $request)
+    {
+        if (!$request->user()->isManager() && !$request->user()->hasPermission('vault.manage')) {
+            return response()->json(['message' => 'غير مصرح لك بإضافة منصات للخزنة.'], 403);
+        }
+
+        $this->ensureVaultUnlocked($request);
+
+        $validated = $request->validate([
+            'name' => [
+                'required',
+                'string',
+                'min:2',
+                'max:50',
+                'regex:/^[\p{L}\p{N}][\p{L}\p{N}\s\.\-_\/&()+]+$/u',
+            ],
+            'category' => ['nullable', 'string', 'max:60'],
+        ], [
+            'name.required' => 'يرجى إدخال اسم المنصة.',
+            'name.min' => 'اسم المنصة قصير جداً (الحد الأدنى حرفان).',
+            'name.max' => 'اسم المنصة يتجاوز الحد الأقصى المسموح به (50 حرف).',
+            'name.regex' => 'اسم المنصة يجب أن يبدأ بحرف أو رقم ولا يحتوي على رموز غير صالحة.',
+        ]);
+
+        $normalizedName = trim(preg_replace('/\s+/', ' ', $validated['name']) ?? '');
+        if (mb_strlen($normalizedName) < 2) {
+            return response()->json(['message' => 'اسم المنصة قصير جداً.'], 422);
+        }
+
+        $existing = VaultPlatform::whereRaw('LOWER(name) = ?', [mb_strtolower($normalizedName)])->first();
+        if ($existing) {
+            if (!$existing->is_active) {
+                $existing->update(['is_active' => true]);
+            }
+
+            return response()->json([
+                'message' => 'المنصة موجودة بالفعل في القائمة',
+                'data' => $existing->only(['id', 'name', 'category']),
+                'already_exists' => true,
+            ], 200);
+        }
+
+        $category = trim((string) ($validated['category'] ?? '')) ?: 'مخصصة';
+        $platform = VaultPlatform::ensureExists($normalizedName, $category);
+
+        return response()->json([
+            'message' => 'تمت إضافة المنصة إلى القائمة بنجاح',
+            'data' => $platform->only(['id', 'name', 'category']),
+            'already_exists' => false,
+        ], 201);
+    }
+
     // 5. إضافة حساب جديد لعميل
     public function store(ClientCredentialRequest $request, Client $client)
     {
@@ -109,7 +184,11 @@ class ClientVaultController extends Controller
         }
 
         $this->ensureVaultUnlocked($request);
-        $credential = $client->credentials()->create($request->validated());
+        $validated = $request->validated();
+        $platform = VaultPlatform::ensureExists($validated['platform'], 'مخصصة');
+        $validated['platform'] = $platform->name;
+
+        $credential = $client->credentials()->create($validated);
 
         return response()->json([
             'message' => 'تم حفظ البيانات المشفرة في الخزنة بنجاح',
@@ -125,7 +204,11 @@ class ClientVaultController extends Controller
         }
 
         $this->ensureVaultUnlocked($request);
-        $credential->update($request->validated());
+        $validated = $request->validated();
+        $platform = VaultPlatform::ensureExists($validated['platform'], 'مخصصة');
+        $validated['platform'] = $platform->name;
+
+        $credential->update($validated);
 
         return response()->json([
             'message' => 'تم التحديث بنجاح',

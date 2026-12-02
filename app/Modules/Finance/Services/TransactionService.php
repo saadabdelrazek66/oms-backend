@@ -95,6 +95,9 @@ class TransactionService
             }
 
             // 6. إنشاء سجل المعاملة
+            $amortizationService = app(ExpenseAmortizationService::class);
+            $amortizationAttrs = $amortizationService->resolveAttributesForCreate($data, $trxType);
+
             $transaction = FinancialTransaction::create([
                 'transaction_number' => $transactionNumber,
                 'type' => $data['type'],
@@ -113,12 +116,17 @@ class TransactionService
                 'revenue_nature' => $data['revenue_nature'] ?? null,
                 'project_id' => $data['project_id'] ?? null,
                 'salary_month' => $data['salary_month'] ?? (($data['type'] === TransactionType::INCOME->value && ($data['revenue_nature'] ?? null) === RevenueNature::RETAINER->value) ? date('Y-m', strtotime($data['transaction_date'])) : null),
+                'expense_cycle' => $amortizationAttrs['expense_cycle'],
+                'allocation_months' => $amortizationAttrs['allocation_months'],
+                'allocation_start_month' => $amortizationAttrs['allocation_start_month'],
                 'transaction_date' => $data['transaction_date'],
                 'created_by' => $user?->id,
                 'description' => $data['description'] ?? null,
                 'attachment_path' => $attachmentPath,
                 'metadata' => $data['metadata'] ?? null,
             ]);
+
+            $amortizationService->syncAllocations($transaction);
 
             // 7. تحديث رصيد الخزينة بالدقة المطلقة إن كانت المعاملة مكتملة
             if ($status === TransactionStatus::COMPLETED) {
@@ -134,7 +142,7 @@ class TransactionService
                 }
             }
 
-            return $transaction->load(['category', 'account', 'creator', 'project']);
+            return $transaction->load(['category', 'account', 'creator', 'project', 'expenseAllocations']);
         });
     }
 
@@ -174,6 +182,8 @@ class TransactionService
                 'voided_at' => now(),
                 'void_reason' => $reason,
             ]);
+
+            app(ExpenseAmortizationService::class)->markVoided($transaction);
 
             // عكس وإلغاء الاستحقاقات التابعة للمعاملة المبطلة
             \App\Modules\Finance\Models\FinancialCommission::where('source_transaction_id', $transaction->id)
@@ -278,6 +288,9 @@ class TransactionService
             }
 
             // 4. تحديث البيانات
+            $amortizationService = app(ExpenseAmortizationService::class);
+            $amortizationAttrs = $amortizationService->resolveAttributesForUpdate($transaction, $data, $newType);
+
             $transaction->update([
                 'type' => $newType,
                 'category_id' => $data['category_id'] ?? $transaction->category_id,
@@ -295,10 +308,15 @@ class TransactionService
                 'revenue_nature' => array_key_exists('revenue_nature', $data) ? $data['revenue_nature'] : $transaction->revenue_nature,
                 'project_id' => array_key_exists('project_id', $data) ? $data['project_id'] : $transaction->project_id,
                 'salary_month' => array_key_exists('salary_month', $data) ? $data['salary_month'] : (($newType === TransactionType::INCOME && (($data['revenue_nature'] ?? ($transaction->revenue_nature instanceof \BackedEnum ? $transaction->revenue_nature->value : $transaction->revenue_nature))) === RevenueNature::RETAINER->value) ? date('Y-m', strtotime($data['transaction_date'] ?? $transaction->transaction_date)) : $transaction->salary_month),
+                'expense_cycle' => $amortizationAttrs['expense_cycle'],
+                'allocation_months' => $amortizationAttrs['allocation_months'],
+                'allocation_start_month' => $amortizationAttrs['allocation_start_month'],
                 'transaction_date' => $data['transaction_date'] ?? $transaction->transaction_date,
                 'description' => array_key_exists('description', $data) ? $data['description'] : $transaction->description,
                 'attachment_path' => $data['attachment_path'] ?? $transaction->attachment_path,
             ]);
+
+            $amortizationService->syncAllocations($transaction);
 
             // 5. تطبيق الأثر المالي الجديد على الحساب الجديد
             if ($newStatus === TransactionStatus::COMPLETED) {
@@ -309,7 +327,7 @@ class TransactionService
                 $this->applyBalanceEffect($targetAccount, $newType, $newAmount);
             }
 
-            return $transaction->fresh(['category', 'account', 'creator', 'project']);
+            return $transaction->fresh(['category', 'account', 'creator', 'project', 'expenseAllocations']);
         });
     }
 

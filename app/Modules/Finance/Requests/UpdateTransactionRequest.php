@@ -2,6 +2,7 @@
 
 namespace App\Modules\Finance\Requests;
 
+use App\Modules\Finance\Enums\ExpenseCycle;
 use App\Modules\Finance\Enums\PaymentMethod;
 use App\Modules\Finance\Enums\RevenueNature;
 use App\Modules\Finance\Enums\TransactionStatus;
@@ -48,6 +49,9 @@ class UpdateTransactionRequest extends FormRequest
             'project_id' => ['nullable', 'integer', 'exists:projects,id'],
             'salary_month' => ['nullable', 'string', 'regex:/^\d{4}-(0[1-9]|1[0-2])$/'],
             'allow_duplicate_retainer' => ['nullable', 'boolean'],
+            'expense_cycle' => ['nullable', 'string', Rule::enum(ExpenseCycle::class)],
+            'allocation_months' => ['nullable', 'integer', 'min:1', 'max:120'],
+            'allocation_start_month' => ['nullable', 'string', 'regex:/^\d{4}-(0[1-9]|1[0-2])$/'],
 
             'transaction_date' => [
                 'sometimes',
@@ -72,6 +76,9 @@ class UpdateTransactionRequest extends FormRequest
             }
 
             $type = $this->input('type', $transaction?->type?->value ?? TransactionType::EXPENSE->value);
+            if ($type === TransactionType::EXPENSE->value && $this->input('expense_cycle') === ExpenseCycle::CUSTOM->value && !$this->filled('allocation_months')) {
+                $validator->errors()->add('allocation_months', 'يرجى تحديد عدد الأشهر عند اختيار مدة توزيع مخصصة.');
+            }
             $accountId = $this->input('account_id', $transaction?->account_id);
             $amount = $this->input('amount', $transaction?->amount);
 
@@ -222,6 +229,11 @@ class UpdateTransactionRequest extends FormRequest
             'transaction_date.required' => 'تاريخ المعاملة الفعلي مطلوب.',
             'transaction_date.date_format' => 'صيغة تاريخ المعاملة يجب أن تكون YYYY-MM-DD.',
             'salary_month.regex' => 'شهر الراتب يجب أن يكون بصيغة سنة-شهر صالحة (مثال: 2026-10).',
+            'expense_cycle.enum' => 'دورية المصروف المحددة غير صالحة.',
+            'allocation_months.integer' => 'عدد أشهر التوزيع يجب أن يكون رقماً صحيحاً.',
+            'allocation_months.min' => 'عدد أشهر التوزيع يجب أن يكون شهراً واحداً على الأقل.',
+            'allocation_months.max' => 'عدد أشهر التوزيع لا يمكن أن يتجاوز 120 شهراً.',
+            'allocation_start_month.regex' => 'شهر بداية التوزيع يجب أن يكون بصيغة YYYY-MM.',
             'revenue_nature.enum' => 'طبيعة الإيراد المحددة غير صالحة.',
             'revenue_nature.Illuminate\Validation\Rules\Enum' => 'طبيعة الإيراد المحددة غير صالحة.',
             'beneficiary_name.min' => 'اسم الجهة أو المستفيد يجب ألا يقل عن حرفين.',

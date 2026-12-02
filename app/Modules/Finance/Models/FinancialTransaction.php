@@ -4,6 +4,7 @@ namespace App\Modules\Finance\Models;
 
 use App\Models\User;
 use App\Models\Project;
+use App\Modules\Finance\Enums\ExpenseCycle;
 use App\Modules\Finance\Enums\PaymentMethod;
 use App\Modules\Finance\Enums\RevenueNature;
 use App\Modules\Finance\Enums\TransactionStatus;
@@ -11,6 +12,7 @@ use App\Modules\Finance\Enums\TransactionType;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Spatie\Activitylog\LogOptions;
 use Spatie\Activitylog\Traits\LogsActivity;
@@ -39,6 +41,9 @@ class FinancialTransaction extends Model
         'revenue_nature',
         'project_id',
         'salary_month',
+        'expense_cycle',
+        'allocation_months',
+        'allocation_start_month',
         'transaction_date',
         'created_by',
         'voided_by',
@@ -54,6 +59,8 @@ class FinancialTransaction extends Model
         'payment_method' => PaymentMethod::class,
         'status' => TransactionStatus::class,
         'revenue_nature' => RevenueNature::class,
+        'expense_cycle' => ExpenseCycle::class,
+        'allocation_months' => 'integer',
         'amount' => 'decimal:2',
         'exchange_rate' => 'decimal:4',
         'amount_in_base_currency' => 'decimal:2',
@@ -108,5 +115,10 @@ class FinancialTransaction extends Model
     public function entity(): MorphTo
     {
         return $this->morphTo();
+    }
+
+    public function expenseAllocations(): HasMany
+    {
+        return $this->hasMany(FinancialExpenseAllocation::class, 'transaction_id')->orderBy('installment_number');
     }
 }

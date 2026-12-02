@@ -50,16 +50,17 @@ class FinancialExcelExportService
      */
     public function export(string $startDate, string $endDate, array $customPartners = []): StreamedResponse
     {
-        // 1. جلب كافة المعاملات المالية المكتملة في الفترة المحددة مع العلاقات
-        $transactions = FinancialTransaction::with(['category', 'account', 'entity', 'project'])
+        // 1. جلب الإيرادات المكتملة والمصروفات التشغيلية المعترف بها (بما فيها الأقساط الموزعة على الفترة)
+        $incomes = FinancialTransaction::with(['category', 'account', 'entity', 'project'])
+            ->where('type', TransactionType::INCOME)
             ->where('status', TransactionStatus::COMPLETED)
             ->whereBetween('transaction_date', [$startDate, $endDate])
             ->orderBy('transaction_date', 'asc')
             ->orderBy('id', 'asc')
             ->get();
 
-        $incomes = $transactions->where('type', TransactionType::INCOME);
-        $expenses = $transactions->where('type', TransactionType::EXPENSE);
+        $expenses = app(ExpenseAmortizationService::class)
+            ->getRecognizedPeriodExpenses($startDate, $endDate, ['category', 'account', 'entity', 'project']);
 
         $totalIncome = (float) $incomes->sum('amount_in_base_currency');
         $totalExpense = (float) $expenses->sum('amount_in_base_currency');
@@ -572,9 +573,11 @@ class FinancialExcelExportService
                 $jobTitle = 'موظف بالمنظومة';
             }
 
-            // بيان الاستحقاق (مثال: راتب شهر 11-2026 أو تسوية مهام)
+            // بيان الاستحقاق (مثال: راتب شهر 11-2026 أو قسط اشتراك موزع)
             $periodNote = 'مصروف تشغيلي';
-            if ($trx->salary_month) {
+            if (!empty($trx->is_amortized_installment)) {
+                $periodNote = "قسط موزع {$trx->installment_number}/{$trx->total_installments} ({$trx->allocation_month})";
+            } elseif ($trx->salary_month) {
                 $periodNote = "راتب شهر {$trx->salary_month}";
             }
 

@@ -168,10 +168,10 @@ class PayloadOptimizationStep5Test extends TestCase
         $this->assertNotNull($row);
         $this->assertSame('Vault Secure Client', $row['name']);
         $this->assertStringContainsString('vault-logo.png', $row['logo_url']);
+        $this->assertSame(['01111111111'], $row['phones']);
+        $this->assertSame(['secret@client.test'], $row['emails']);
         $this->assertArrayNotHasKey('bank_name', $row);
         $this->assertArrayNotHasKey('bank_account', $row);
-        $this->assertArrayNotHasKey('phones', $row);
-        $this->assertArrayNotHasKey('emails', $row);
         $this->assertArrayNotHasKey('social_links', $row);
 
         $cred = $row['credentials'][0];

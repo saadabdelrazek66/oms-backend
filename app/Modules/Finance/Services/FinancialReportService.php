@@ -17,10 +17,24 @@ class FinancialReportService
      */
     public function getProfitAndLoss(string $startDate, string $endDate): array
     {
-        $transactions = FinancialTransaction::with('category')
+        $incomes = FinancialTransaction::with('category')
+            ->where('type', TransactionType::INCOME)
             ->where('status', TransactionStatus::COMPLETED)
             ->whereBetween('transaction_date', [$startDate, $endDate])
             ->get();
+
+        $expenses = app(ExpenseAmortizationService::class)
+            ->getRecognizedPeriodExpenses($startDate, $endDate, ['category']);
+
+        $cashExpense = number_format(
+            (float) FinancialTransaction::where('type', TransactionType::EXPENSE)
+                ->where('status', TransactionStatus::COMPLETED)
+                ->whereBetween('transaction_date', [$startDate, $endDate])
+                ->sum('amount_in_base_currency'),
+            2,
+            '.',
+            ''
+        );
 
         $totalIncome = '0.00';
         $totalExpense = '0.00';
@@ -28,44 +42,50 @@ class FinancialReportService
         $incomeByCategory = [];
         $expenseByCategory = [];
 
-        foreach ($transactions as $trx) {
+        foreach ($incomes as $trx) {
             $amount = (string) $trx->amount_in_base_currency;
             $catId = $trx->category_id;
             $catName = $trx->category ? $trx->category->name : 'غير مصنف';
             $catColor = $trx->category ? $trx->category->color : '#94a3b8';
             $catIcon = $trx->category ? $trx->category->icon : '📁';
 
-            if ($trx->type === TransactionType::INCOME) {
-                $totalIncome = bcadd($totalIncome, $amount, 2);
+            $totalIncome = bcadd($totalIncome, $amount, 2);
 
-                if (!isset($incomeByCategory[$catId])) {
-                    $incomeByCategory[$catId] = [
-                        'category_id' => $catId,
-                        'category_name' => $catName,
-                        'color' => $catColor,
-                        'icon' => $catIcon,
-                        'total' => '0.00',
-                        'count' => 0,
-                    ];
-                }
-                $incomeByCategory[$catId]['total'] = bcadd($incomeByCategory[$catId]['total'], $amount, 2);
-                $incomeByCategory[$catId]['count']++;
-            } else {
-                $totalExpense = bcadd($totalExpense, $amount, 2);
-
-                if (!isset($expenseByCategory[$catId])) {
-                    $expenseByCategory[$catId] = [
-                        'category_id' => $catId,
-                        'category_name' => $catName,
-                        'color' => $catColor,
-                        'icon' => $catIcon,
-                        'total' => '0.00',
-                        'count' => 0,
-                    ];
-                }
-                $expenseByCategory[$catId]['total'] = bcadd($expenseByCategory[$catId]['total'], $amount, 2);
-                $expenseByCategory[$catId]['count']++;
+            if (!isset($incomeByCategory[$catId])) {
+                $incomeByCategory[$catId] = [
+                    'category_id' => $catId,
+                    'category_name' => $catName,
+                    'color' => $catColor,
+                    'icon' => $catIcon,
+                    'total' => '0.00',
+                    'count' => 0,
+                ];
             }
+            $incomeByCategory[$catId]['total'] = bcadd($incomeByCategory[$catId]['total'], $amount, 2);
+            $incomeByCategory[$catId]['count']++;
+        }
+
+        foreach ($expenses as $trx) {
+            $amount = (string) $trx->amount_in_base_currency;
+            $catId = $trx->category_id;
+            $catName = $trx->category ? $trx->category->name : 'غير مصنف';
+            $catColor = $trx->category ? $trx->category->color : '#94a3b8';
+            $catIcon = $trx->category ? $trx->category->icon : '📁';
+
+            $totalExpense = bcadd($totalExpense, $amount, 2);
+
+            if (!isset($expenseByCategory[$catId])) {
+                $expenseByCategory[$catId] = [
+                    'category_id' => $catId,
+                    'category_name' => $catName,
+                    'color' => $catColor,
+                    'icon' => $catIcon,
+                    'total' => '0.00',
+                    'count' => 0,
+                ];
+            }
+            $expenseByCategory[$catId]['total'] = bcadd($expenseByCategory[$catId]['total'], $amount, 2);
+            $expenseByCategory[$catId]['count']++;
         }
 
         // صافي الربح / الخسارة
@@ -112,6 +132,7 @@ class FinancialReportService
             'summary' => [
                 'total_income' => $totalIncome,
                 'total_expense' => $totalExpense,
+                'cash_expense' => $cashExpense,
                 'net_profit' => $netProfit,
                 'profit_margin_percentage' => (float) $profitMargin,
                 'is_profitable' => (float) $netProfit >= 0,
@@ -146,26 +167,37 @@ class FinancialReportService
         }
 
         // 2. تحليل التدفق النقدي لآخر 6 أشهر
+        $amortizationService = app(ExpenseAmortizationService::class);
         $monthlyTrends = [];
         for ($i = 5; $i >= 0; $i--) {
             $month = date('Y-m', strtotime("-{$i} months"));
             $startDate = "{$month}-01";
             $endDate = date('Y-m-t', strtotime($startDate));
 
-            $monthTrx = FinancialTransaction::where('status', TransactionStatus::COMPLETED)
-                ->whereBetween('transaction_date', [$startDate, $endDate])
-                ->get();
+            $income = number_format(
+                (float) FinancialTransaction::where('status', TransactionStatus::COMPLETED)
+                    ->where('type', TransactionType::INCOME)
+                    ->whereBetween('transaction_date', [$startDate, $endDate])
+                    ->sum('amount_in_base_currency'),
+                2,
+                '.',
+                ''
+            );
 
-            $income = '0.00';
+            $cashExpense = number_format(
+                (float) FinancialTransaction::where('status', TransactionStatus::COMPLETED)
+                    ->where('type', TransactionType::EXPENSE)
+                    ->whereBetween('transaction_date', [$startDate, $endDate])
+                    ->sum('amount_in_base_currency'),
+                2,
+                '.',
+                ''
+            );
+
+            $recognizedExpenses = $amortizationService->getRecognizedPeriodExpenses($startDate, $endDate);
             $expense = '0.00';
-
-            foreach ($monthTrx as $trx) {
-                $amount = (string) $trx->amount_in_base_currency;
-                if ($trx->type === TransactionType::INCOME) {
-                    $income = bcadd($income, $amount, 2);
-                } else {
-                    $expense = bcadd($expense, $amount, 2);
-                }
+            foreach ($recognizedExpenses as $expRow) {
+                $expense = bcadd($expense, (string) $expRow->amount_in_base_currency, 2);
             }
 
             $monthlyTrends[] = [
@@ -173,6 +205,7 @@ class FinancialReportService
                 'month_name_ar' => date('F Y', strtotime($startDate)),
                 'income' => $income,
                 'expense' => $expense,
+                'cash_expense' => $cashExpense,
                 'net' => bcsub($income, $expense, 2),
             ];
         }

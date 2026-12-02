@@ -2,6 +2,7 @@
 
 namespace App\Modules\Finance\Models;
 
+use App\Modules\Finance\Enums\ExpenseCycle;
 use App\Modules\Finance\Enums\TransactionType;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\SoftDeletes;
@@ -21,6 +22,8 @@ class FinancialCategory extends Model
         'type',
         'cost_type',
         'fixed_amount',
+        'default_expense_cycle',
+        'default_allocation_months',
         'slug',
         'is_system',
         'parent_id',
@@ -34,6 +37,8 @@ class FinancialCategory extends Model
         'type' => TransactionType::class,
         'cost_type' => 'string',
         'fixed_amount' => 'decimal:2',
+        'default_expense_cycle' => ExpenseCycle::class,
+        'default_allocation_months' => 'integer',
         'is_system' => 'boolean',
         'is_active' => 'boolean',
     ];

@@ -2,6 +2,7 @@
 
 namespace App\Modules\Finance\Requests;
 
+use App\Modules\Finance\Enums\ExpenseCycle;
 use App\Modules\Finance\Enums\TransactionType;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
@@ -28,6 +29,8 @@ class StoreCategoryRequest extends FormRequest
                 'max:999999999.99',
                 'regex:/^\d+(\.\d{1,2})?$/',
             ],
+            'default_expense_cycle' => ['nullable', 'string', Rule::enum(ExpenseCycle::class)],
+            'default_allocation_months' => ['nullable', 'integer', 'min:1', 'max:120'],
             'slug' => ['nullable', 'string', 'max:100', Rule::unique('financial_categories', 'slug')->ignore($categoryId)],
             'parent_id' => ['nullable', 'integer', 'exists:financial_categories,id'],
             'color' => ['nullable', 'string', 'regex:/^#([a-fA-F0-9]{6}|[a-fA-F0-9]{3})$/'],

@@ -3,9 +3,11 @@
 namespace App\Modules\Finance\Controllers;
 
 use App\Http\Controllers\Controller;
+use App\Modules\Finance\Enums\TransactionType;
 use App\Modules\Finance\Models\FinancialCategory;
 use App\Modules\Finance\Requests\StoreCategoryRequest;
 use App\Modules\Finance\Resources\FinancialCategoryResource;
+use App\Modules\Finance\Services\ExpenseAmortizationService;
 use App\Traits\ApiResponseTrait;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -47,7 +49,7 @@ class FinancialCategoryController extends Controller
      */
     public function store(StoreCategoryRequest $request): JsonResponse
     {
-        $data = $request->validated();
+        $data = $this->applyDefaultExpenseCycle($request->validated());
         if (empty($data['slug'])) {
             $data['slug'] = Str::slug($data['name']);
             // Ensure unique slug
@@ -96,12 +98,41 @@ class FinancialCategoryController extends Controller
             unset($data['slug'], $data['type'], $data['is_system']);
         }
 
+        $data['type'] = $data['type'] ?? $category->type->value;
+        $data = $this->applyDefaultExpenseCycle($data, $category);
+
         $category->update($data);
 
         return $this->successResponse(
             new FinancialCategoryResource($category),
             'تم تحديث بيانات القسم بنجاح'
         );
+    }
+
+    private function applyDefaultExpenseCycle(array $data, ?FinancialCategory $existing = null): array
+    {
+        $typeVal = $data['type'] instanceof TransactionType
+            ? $data['type']->value
+            : (string) ($data['type'] ?? TransactionType::EXPENSE->value);
+
+        if ($typeVal !== TransactionType::EXPENSE->value) {
+            $data['default_expense_cycle'] = 'unscheduled';
+            $data['default_allocation_months'] = 1;
+            return $data;
+        }
+
+        $cycleInput = $data['default_expense_cycle']
+            ?? ($existing?->default_expense_cycle?->value ?? $existing?->default_expense_cycle)
+            ?? 'unscheduled';
+        $monthsInput = isset($data['default_allocation_months'])
+            ? (int) $data['default_allocation_months']
+            : ($existing?->default_allocation_months ?? null);
+
+        $normalized = app(ExpenseAmortizationService::class)->normalizeCycleAndMonths($cycleInput, $monthsInput);
+        $data['default_expense_cycle'] = $normalized['expense_cycle'];
+        $data['default_allocation_months'] = $normalized['allocation_months'];
+
+        return $data;
     }
 
     /**

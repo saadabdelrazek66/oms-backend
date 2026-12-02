@@ -2,6 +2,7 @@
 
 namespace App\Modules\Finance\Requests;
 
+use App\Modules\Finance\Enums\ExpenseCycle;
 use App\Modules\Finance\Enums\PaymentMethod;
 use App\Modules\Finance\Enums\RevenueNature;
 use App\Modules\Finance\Enums\TransactionStatus;
@@ -55,10 +56,13 @@ class StoreTransactionRequest extends FormRequest
             'revenue_nature' => ['nullable', 'string', Rule::enum(RevenueNature::class)],
             'project_id' => ['nullable', 'integer', 'exists:projects,id'],
 
-            // 7. حقول الرواتب والعقود الشهرية
+            // 7. حقول الرواتب والعقود الشهرية ودورية المصروف
             'salary_month' => ['nullable', 'string', 'regex:/^\d{4}-(0[1-9]|1[0-2])$/'],
             'allow_duplicate_salary' => ['nullable', 'boolean'],
             'allow_duplicate_retainer' => ['nullable', 'boolean'],
+            'expense_cycle' => ['nullable', 'string', Rule::enum(ExpenseCycle::class)],
+            'allocation_months' => ['nullable', 'integer', 'min:1', 'max:120'],
+            'allocation_start_month' => ['nullable', 'string', 'regex:/^\d{4}-(0[1-9]|1[0-2])$/'],
 
             // 8. التاريخ والمرفقات
             'transaction_date' => [
@@ -196,6 +200,11 @@ class StoreTransactionRequest extends FormRequest
                 }
             }
 
+            // التحقق من تحديد عدد الشهور عند اختيار دورية مصروف مخصصة
+            if ($type === TransactionType::EXPENSE->value && $this->input('expense_cycle') === ExpenseCycle::CUSTOM->value && !$this->filled('allocation_months')) {
+                $validator->errors()->add('allocation_months', 'يرجى تحديد عدد الأشهر عند اختيار مدة توزيع مخصصة.');
+            }
+
             // التحقق من كفاية رصيد الخزينة/المحفظة في حالة المصروف لمنع الرصيد السالب نهائياً
             if ($type === TransactionType::EXPENSE->value && $this->filled('account_id') && $this->filled('amount') && is_numeric($this->input('amount'))) {
                 $account = \App\Modules\Finance\Models\FinancialAccount::find($this->input('account_id'));
@@ -232,6 +241,11 @@ class StoreTransactionRequest extends FormRequest
             'transaction_date.after_or_equal' => 'تاريخ المعاملة غير واقعي ولا يمكن أن يسبق سنة 2020.',
             'transaction_date.before_or_equal' => 'تاريخ المعاملة لا يمكن أن يتجاوز سنة من تاريخ اليوم.',
             'salary_month.regex' => 'شهر الراتب يجب أن يكون بصيغة سنة-شهر صالحة (مثال: 2026-10).',
+            'expense_cycle.enum' => 'دورية المصروف المحددة غير صالحة.',
+            'allocation_months.integer' => 'عدد أشهر التوزيع يجب أن يكون رقماً صحيحاً.',
+            'allocation_months.min' => 'عدد أشهر التوزيع يجب أن يكون شهراً واحداً على الأقل.',
+            'allocation_months.max' => 'عدد أشهر التوزيع لا يمكن أن يتجاوز 120 شهراً.',
+            'allocation_start_month.regex' => 'شهر بداية التوزيع يجب أن يكون بصيغة YYYY-MM.',
             'revenue_nature.enum' => 'طبيعة الإيراد المحددة غير صالحة.',
             'revenue_nature.Illuminate\Validation\Rules\Enum' => 'طبيعة الإيراد المحددة غير صالحة.',
             'beneficiary_name.required' => 'اسم الجهة أو المستفيد مطلوب.',
