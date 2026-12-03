@@ -137,6 +137,11 @@ class SystemSettingController extends Controller
         return response()->json([
             'agency_name' => $all['agency_name'] ?? 'Octo Media',
             'agency_tagline' => $all['agency_tagline'] ?? '',
+            'official_email' => $all['official_email'] ?? '',
+            'official_phone' => $all['official_phone'] ?? '',
+            'commercial_reg' => $all['commercial_reg'] ?? '',
+            'tax_number' => $all['tax_number'] ?? '',
+            'company_address' => $all['company_address'] ?? '',
             'default_currency' => $all['default_currency'] ?? 'EGP',
             'system_timezone' => $all['system_timezone'] ?? 'Africa/Cairo',
             'weekend_days' => $all['weekend_days'] ?? ['friday'],

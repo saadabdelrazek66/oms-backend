@@ -11,7 +11,15 @@ class ClientCredential extends Model
 {
     use LogsActivity;
     protected $fillable = [
-        'client_id', 'platform', 'login_url', 'username', 'password', 'two_factor_notes'
+        'client_id',
+        'platform',
+        'login_url',
+        'email',
+        'username',
+        'backup_email',
+        'phone',
+        'password',
+        'two_factor_notes',
     ];
 
     protected $casts = [

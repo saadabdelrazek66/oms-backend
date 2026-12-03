@@ -62,6 +62,14 @@ class PermissionSeeder extends Seeder
                 'description_ar' => 'إضافة وتعديل وحذف بيانات الدخول السرية للعملاء',
                 'sort_order' => 21,
             ],
+            [
+                'code' => 'vault.export',
+                'module' => 'vault',
+                'action' => 'export',
+                'name_ar' => 'تصدير بيانات الخزنة (Excel)',
+                'description_ar' => 'تصدير حسابات وبيانات دخول العملاء إلى ملفات إكسل منظمة',
+                'sort_order' => 22,
+            ],
 
             // --- 3. المشاريع (Projects) ---
             [
@@ -508,5 +516,6 @@ class PermissionSeeder extends Seeder
 
         $this->call(\App\Modules\Subscriptions\Database\Seeders\SubscriptionPermissionSeeder::class);
         $this->call(\App\Modules\Archive\Database\Seeders\ArchivePermissionSeeder::class);
+        $this->call(\App\Modules\Pricing\Database\Seeders\PricingPermissionSeeder::class);
     }
 }

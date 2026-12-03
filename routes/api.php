@@ -124,11 +124,15 @@ Route::middleware(['auth:sanctum'])->group(function () {
         Route::get('status', [App\Http\Controllers\Api\ClientVaultController::class, 'status'])->middleware('permission:vault.view');
         Route::post('setup-pin', [App\Http\Controllers\Api\ClientVaultController::class, 'setupPin'])->middleware('permission:vault.manage');
         Route::post('verify-pin', [App\Http\Controllers\Api\ClientVaultController::class, 'verifyPin'])->middleware('permission:vault.view');
+        Route::post('change-pin', [App\Http\Controllers\Api\ClientVaultController::class, 'changePin'])->middleware('permission:vault.manage');
+        Route::post('reset-pin', [App\Http\Controllers\Api\ClientVaultController::class, 'resetPin'])->middleware('permission:vault.manage');
+        Route::post('recovery-codes/regenerate', [App\Http\Controllers\Api\ClientVaultController::class, 'regenerateRecoveryCodes'])->middleware('permission:vault.manage');
 
         Route::get('platforms', [App\Http\Controllers\Api\ClientVaultController::class, 'platforms'])->middleware('permission:vault.view');
         Route::post('platforms', [App\Http\Controllers\Api\ClientVaultController::class, 'storePlatform'])->middleware('permission:vault.manage');
 
         Route::get('clients', [App\Http\Controllers\Api\ClientVaultController::class, 'index'])->middleware('permission:vault.view');
+        Route::post('export-excel', [App\Http\Controllers\Api\ClientVaultController::class, 'exportExcel'])->middleware('permission:vault.view,vault.export');
         Route::post('clients/{client}/credentials', [App\Http\Controllers\Api\ClientVaultController::class, 'store'])->middleware('permission:vault.manage');
         Route::put('credentials/{credential}', [App\Http\Controllers\Api\ClientVaultController::class, 'update'])->middleware('permission:vault.manage');
         Route::delete('credentials/{credential}', [App\Http\Controllers\Api\ClientVaultController::class, 'destroy'])->middleware('permission:vault.manage');

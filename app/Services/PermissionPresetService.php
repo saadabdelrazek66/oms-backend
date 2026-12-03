@@ -104,6 +104,7 @@ class PermissionPresetService
                     'workload.view', 'workload.manage',
                     'subscriptions.view',
                     'archive.view',
+                    'pricing.view', 'quotations.view', 'quotations.export',
                     'users.view',
                     'departments.view',
                 ],

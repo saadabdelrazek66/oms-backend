@@ -147,5 +147,52 @@ class ClientVaultPlatformsTest extends TestCase
             ]);
         $dupCredRes->assertStatus(422)
             ->assertJsonValidationErrors(['username']);
+
+        // 4. Missing both email and username fails; providing ONLY email or ONLY username succeeds;
+        //    phone & backup_email are optional and validated cleanly when provided.
+        $missingBothRes = $this->withHeaders(['X-Vault-Pin' => '4321'])
+            ->postJson("/api/vault/clients/{$client->id}/credentials", [
+                'platform' => 'Facebook',
+                'password' => 'StrongPass123',
+            ]);
+        $missingBothRes->assertStatus(422)
+            ->assertJsonValidationErrors(['email', 'username']);
+
+        $emailOnlyRes = $this->withHeaders(['X-Vault-Pin' => '4321'])
+            ->postJson("/api/vault/clients/{$client->id}/credentials", [
+                'platform' => 'Facebook',
+                'email' => 'owner@brand.com',
+                'password' => 'Pass#111',
+            ]);
+        $emailOnlyRes->assertCreated()
+            ->assertJsonPath('data.email', 'owner@brand.com')
+            ->assertJsonPath('data.username', null);
+
+        $badOptionalRes = $this->withHeaders(['X-Vault-Pin' => '4321'])
+            ->postJson("/api/vault/clients/{$client->id}/credentials", [
+                'platform' => 'TikTok',
+                'email' => 'tiktok@brand.com',
+                'username' => 'brand_official',
+                'backup_email' => 'TIKTOK@brand.com',
+                'phone' => 'abc12',
+                'password' => 'Pass#222',
+            ]);
+        $badOptionalRes->assertStatus(422)
+            ->assertJsonValidationErrors(['backup_email', 'phone']);
+
+        $fullRes = $this->withHeaders(['X-Vault-Pin' => '4321'])
+            ->postJson("/api/vault/clients/{$client->id}/credentials", [
+                'platform' => 'TikTok',
+                'email' => 'tiktok@brand.com',
+                'username' => 'brand_official',
+                'backup_email' => 'recovery@brand.com',
+                'phone' => '+20 101 234 5678',
+                'password' => 'Pass#222',
+            ]);
+        $fullRes->assertCreated()
+            ->assertJsonPath('data.email', 'tiktok@brand.com')
+            ->assertJsonPath('data.username', 'brand_official')
+            ->assertJsonPath('data.backup_email', 'recovery@brand.com')
+            ->assertJsonPath('data.phone', '+20 101 234 5678');
     }
 }

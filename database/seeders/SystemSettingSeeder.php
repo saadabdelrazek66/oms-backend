@@ -97,6 +97,36 @@ class SystemSettingSeeder extends Seeder
                 ],
                 'sort_order' => 16,
             ],
+            [
+                'key' => 'commercial_reg',
+                'value' => '',
+                'group' => 'general',
+                'type' => 'string',
+                'name_ar' => 'رقم السجل التجاري (اختياري)',
+                'description_ar' => 'رقم السجل التجاري للشركة ليظهر تلقائياً في ترويسة عروض الأسعار والفواتير الرسمية.',
+                'options' => null,
+                'sort_order' => 17,
+            ],
+            [
+                'key' => 'tax_number',
+                'value' => '',
+                'group' => 'general',
+                'type' => 'string',
+                'name_ar' => 'رقم البطاقة الضريبية (اختياري)',
+                'description_ar' => 'رقم التسجيل الضريبي للشركة ليظهر تلقائياً في عروض الأسعار والفواتير الـ PDF.',
+                'options' => null,
+                'sort_order' => 18,
+            ],
+            [
+                'key' => 'company_address',
+                'value' => '',
+                'group' => 'general',
+                'type' => 'string',
+                'name_ar' => 'عنوان الشركة الرئيسي (اختياري)',
+                'description_ar' => 'العنوان التفصيلي لمقر الشركة ليظهر في المستندات الرسمية وعروض الأسعار.',
+                'options' => null,
+                'sort_order' => 19,
+            ],
 
             // ==========================================
             // ⏱️ 2. سياسات الدوام وحِمل العمل (Workload)

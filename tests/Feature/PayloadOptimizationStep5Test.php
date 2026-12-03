@@ -143,7 +143,10 @@ class PayloadOptimizationStep5Test extends TestCase
         $client->credentials()->create([
             'platform' => 'Instagram',
             'login_url' => 'https://instagram.com/accounts/login',
+            'email' => 'ig@client.test',
             'username' => 'vault_user',
+            'backup_email' => 'recovery@client.test',
+            'phone' => '+201012345678',
             'password' => 'SecretPass!123',
             'two_factor_notes' => 'Backup 123456',
         ]);
@@ -176,7 +179,10 @@ class PayloadOptimizationStep5Test extends TestCase
 
         $cred = $row['credentials'][0];
         $this->assertSame('Instagram', $cred['platform']);
+        $this->assertSame('ig@client.test', $cred['email']);
         $this->assertSame('vault_user', $cred['username']);
+        $this->assertSame('recovery@client.test', $cred['backup_email']);
+        $this->assertSame('+201012345678', $cred['phone']);
         $this->assertSame('SecretPass!123', $cred['password']);
         $this->assertSame('Backup 123456', $cred['two_factor_notes']);
     }

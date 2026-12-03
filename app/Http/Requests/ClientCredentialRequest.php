@@ -31,8 +31,26 @@ class ClientCredentialRequest extends FormRequest
             $updates['login_url'] = $trimmedUrl === '' ? null : $trimmedUrl;
         }
 
-        if ($this->has('username') && is_string($this->username)) {
-            $updates['username'] = trim($this->username);
+        if ($this->has('email')) {
+            $trimmedEmail = is_string($this->email) ? trim($this->email) : $this->email;
+            $updates['email'] = $trimmedEmail === '' ? null : $trimmedEmail;
+        }
+
+        if ($this->has('username')) {
+            $trimmedUsername = is_string($this->username) ? trim($this->username) : $this->username;
+            $updates['username'] = $trimmedUsername === '' ? null : $trimmedUsername;
+        }
+
+        if ($this->has('backup_email')) {
+            $trimmedBackup = is_string($this->backup_email) ? trim($this->backup_email) : $this->backup_email;
+            $updates['backup_email'] = $trimmedBackup === '' ? null : $trimmedBackup;
+        }
+
+        if ($this->has('phone')) {
+            $trimmedPhone = is_string($this->phone)
+                ? trim(preg_replace('/\s+/', ' ', $this->phone) ?? '')
+                : $this->phone;
+            $updates['phone'] = $trimmedPhone === '' ? null : $trimmedPhone;
         }
 
         if ($this->has('two_factor_notes')) {
@@ -63,8 +81,17 @@ class ClientCredentialRequest extends FormRequest
             // الرابط: اختياري، ويجب أن يكون بصيغة http/https صحيحة
             'login_url' => ['nullable', 'string', 'url:http,https', 'max:500'],
 
-            // اسم المستخدم/الإيميل: إجباري، من 3 إلى 255 حرفاً
-            'username' => ['required', 'string', 'min:3', 'max:255'],
+            // الإيميل الأساسي: مطلوب فقط إذا كان اسم المستخدم فارغاً، واختياري عند إدخال اسم المستخدم
+            'email' => ['nullable', 'string', 'email:rfc', 'max:255', 'required_without:username'],
+
+            // اسم المستخدم المنفصل: مطلوب فقط إذا كان الإيميل الأساسي فارغاً، واختياري عند إدخال الإيميل
+            'username' => ['nullable', 'string', 'min:2', 'max:255', 'required_without:email'],
+
+            // الإيميل البديل: اختياري، وبصيغة بريد صحيحة عند إدخاله
+            'backup_email' => ['nullable', 'string', 'email:rfc', 'max:255'],
+
+            // رقم الهاتف المربوط بالحساب: اختياري
+            'phone' => ['nullable', 'string', 'max:30'],
 
             // الباسورد: مسموح بأي طول أو تركيب فعلي لحساب العميل (دون تعقيد)، فقط غير فارغ تماماً
             'password' => ['required', 'string', 'min:1', 'max:1000'],
@@ -77,7 +104,7 @@ class ClientCredentialRequest extends FormRequest
     public function withValidator(Validator $validator): void
     {
         $validator->after(function (Validator $validator) {
-            // 1. فحص أن كلمة المرور ليست مسافات فارغة فقط (مع قبول أي طول حقيقي مثل حرفين بعد تأكيد المستخدم)
+            // 1. فحص أن كلمة المرور ليست مسافات فارغة فقط
             $password = (string) $this->input('password', '');
             if ($password !== '' && trim($password) === '') {
                 $validator->errors()->add('password', 'كلمة المرور لا يمكن أن تتكون من مسافات فارغة فقط.');
@@ -97,19 +124,48 @@ class ClientCredentialRequest extends FormRequest
                 }
             }
 
-            // 3. فحص صيغة اسم المستخدم / البريد الإلكتروني ومنع الأسطر الجديدة
-            $username = (string) $this->input('username', '');
-            if ($username !== '' && !$validator->errors()->has('username')) {
-                if (preg_match('/[\r\n]/', $username)) {
+            // 3. فحص البريد الإلكتروني الأساسي واسم المستخدم والإيميل البديل
+            $email = $this->input('email');
+            $emailStr = is_string($email) ? $email : '';
+            if ($emailStr !== '' && !$validator->errors()->has('email')) {
+                if (preg_match('/[\r\n\s]/', $emailStr) || filter_var($emailStr, FILTER_VALIDATE_EMAIL) === false) {
+                    $validator->errors()->add('email', 'صيغة البريد الإلكتروني غير صحيحة (مثال: name@domain.com).');
+                }
+            }
+
+            $username = $this->input('username');
+            $usernameStr = is_string($username) ? $username : '';
+            if ($usernameStr !== '' && !$validator->errors()->has('username')) {
+                if (preg_match('/[\r\n]/', $usernameStr)) {
                     $validator->errors()->add('username', 'اسم المستخدم لا يمكن أن يحتوي على أسطر جديدة.');
-                } elseif (mb_strlen(preg_replace('/\s+/u', '', $username) ?? '') < 3) {
-                    $validator->errors()->add('username', 'اسم المستخدم أو الإيميل يجب أن يحتوي على 3 أحرف حقيقية على الأقل.');
-                } elseif (str_contains($username, '@') && filter_var($username, FILTER_VALIDATE_EMAIL) === false) {
+                } elseif (mb_strlen(preg_replace('/\s+/u', '', $usernameStr) ?? '') < 2) {
+                    $validator->errors()->add('username', 'اسم المستخدم يجب أن يحتوي على حرفين حقيقيين على الأقل.');
+                } elseif (str_contains($usernameStr, '@') && filter_var($usernameStr, FILTER_VALIDATE_EMAIL) === false) {
                     $validator->errors()->add('username', 'صيغة البريد الإلكتروني غير صحيحة (مثال: name@domain.com).');
                 }
             }
 
-            // 4. منع تكرار نفس الحساب (نفس المنصة ونفس اسم المستخدم) لنفس العميل
+            $backupEmail = $this->input('backup_email');
+            $backupStr = is_string($backupEmail) ? $backupEmail : '';
+            if ($backupStr !== '' && !$validator->errors()->has('backup_email')) {
+                if (preg_match('/[\r\n\s]/', $backupStr) || filter_var($backupStr, FILTER_VALIDATE_EMAIL) === false) {
+                    $validator->errors()->add('backup_email', 'صيغة الإيميل البديل غير صحيحة (مثال: recovery@domain.com).');
+                } elseif ($emailStr !== '' && mb_strtolower($backupStr) === mb_strtolower($emailStr)) {
+                    $validator->errors()->add('backup_email', 'الإيميل البديل لا يمكن أن يكون مطابقاً للبريد الإلكتروني الأساسي.');
+                }
+            }
+
+            // 4. فحص صيغة رقم الهاتف المربوط (اختياري)
+            $phone = $this->input('phone');
+            $phoneStr = is_string($phone) ? $phone : '';
+            if ($phoneStr !== '' && !$validator->errors()->has('phone')) {
+                $digitsOnly = preg_replace('/\D/', '', $phoneStr) ?? '';
+                if (!preg_match('/^[+\d][\d\s\-().]*$/', $phoneStr) || strlen($digitsOnly) < 7 || strlen($digitsOnly) > 20) {
+                    $validator->errors()->add('phone', 'رقم الهاتف غير صالح (يجب أن يحتوي على 7 إلى 20 رقماً دون أحرف).');
+                }
+            }
+
+            // 5. منع تكرار نفس الحساب (نفس المنصة ونفس الإيميل أو نفس اسم المستخدم) لنفس العميل
             if ($validator->errors()->isNotEmpty()) {
                 return;
             }
@@ -122,18 +178,33 @@ class ClientCredentialRequest extends FormRequest
 
             if ($clientId) {
                 $platformNorm = mb_strtolower((string) $this->input('platform', ''));
-                $usernameNorm = mb_strtolower($username);
 
-                $duplicateQuery = ClientCredential::where('client_id', $clientId)
-                    ->whereRaw('LOWER(platform) = ?', [$platformNorm])
-                    ->whereRaw('LOWER(username) = ?', [$usernameNorm]);
+                if ($emailStr !== '') {
+                    $dupEmailQuery = ClientCredential::where('client_id', $clientId)
+                        ->whereRaw('LOWER(platform) = ?', [$platformNorm])
+                        ->whereRaw('LOWER(email) = ?', [mb_strtolower($emailStr)]);
 
-                if ($routeCredential instanceof ClientCredential) {
-                    $duplicateQuery->where('id', '!=', $routeCredential->id);
+                    if ($routeCredential instanceof ClientCredential) {
+                        $dupEmailQuery->where('id', '!=', $routeCredential->id);
+                    }
+
+                    if ($dupEmailQuery->exists()) {
+                        $validator->errors()->add('email', 'هذا البريد الإلكتروني مسجل بالفعل على نفس المنصة لهذا العميل.');
+                    }
                 }
 
-                if ($duplicateQuery->exists()) {
-                    $validator->errors()->add('username', 'هذا الحساب (نفس المنصة ونفس اسم المستخدم) مسجل بالفعل لهذا العميل.');
+                if ($usernameStr !== '') {
+                    $dupUsernameQuery = ClientCredential::where('client_id', $clientId)
+                        ->whereRaw('LOWER(platform) = ?', [$platformNorm])
+                        ->whereRaw('LOWER(username) = ?', [mb_strtolower($usernameStr)]);
+
+                    if ($routeCredential instanceof ClientCredential) {
+                        $dupUsernameQuery->where('id', '!=', $routeCredential->id);
+                    }
+
+                    if ($dupUsernameQuery->exists()) {
+                        $validator->errors()->add('username', 'اسم المستخدم هذا مسجل بالفعل على نفس المنصة لهذا العميل.');
+                    }
                 }
             }
         });
@@ -153,9 +224,18 @@ class ClientCredentialRequest extends FormRequest
             'login_url.url' => 'رابط تسجيل الدخول غير صالح (يجب أن يبدأ بـ http:// أو https://).',
             'login_url.max' => 'الرابط طويل جداً (الحد الأقصى 500 حرف).',
 
-            'username.required' => 'اسم المستخدم أو البريد الإلكتروني مطلوب.',
-            'username.min' => 'اسم المستخدم أو الإيميل يجب ألا يقل عن 3 أحرف.',
+            'email.required_without' => 'يرجى إدخال البريد الإلكتروني أو اسم المستخدم على الأقل.',
+            'email.email' => 'صيغة البريد الإلكتروني غير صحيحة (مثال: name@domain.com).',
+            'email.max' => 'البريد الإلكتروني طويل جداً (الحد الأقصى 255 حرفاً).',
+
+            'username.required_without' => 'يرجى إدخال اسم المستخدم أو البريد الإلكتروني على الأقل.',
+            'username.min' => 'اسم المستخدم يجب ألا يقل عن حرفين.',
             'username.max' => 'اسم المستخدم المدخل طويل جداً (الحد الأقصى 255 حرف).',
+
+            'backup_email.email' => 'صيغة الإيميل البديل غير صحيحة (مثال: recovery@domain.com).',
+            'backup_email.max' => 'الإيميل البديل طويل جداً (الحد الأقصى 255 حرفاً).',
+
+            'phone.max' => 'رقم الهاتف يتجاوز الحد الأقصى المسموح به (30 حرفاً).',
 
             'password.required' => 'يرجى إدخال كلمة المرور الخاصة بالحساب.',
             'password.min' => 'يرجى إدخال كلمة المرور الخاصة بالحساب.',

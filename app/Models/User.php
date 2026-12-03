@@ -22,7 +22,7 @@ use Illuminate\Database\Eloquent\SoftDeletes;
 #[Fillable(['name','job_title', 'email', 'password', 'role', 'salary',
         'default_task_rate', 'commission_type', 'commission_rate',
         'has_custom_permissions', 'phone','work_type', 'work_start_time', 'work_end_time', 'daily_work_hours', 'work_start_day', 'work_end_day', 'working_days'])]
-#[Hidden(['password', 'remember_token'])]
+#[Hidden(['password', 'remember_token', 'vault_pin', 'vault_recovery_codes'])]
 class User extends Authenticatable
 {
     /** @use HasFactory<UserFactory> */
@@ -45,6 +45,9 @@ class User extends Authenticatable
             'salary' => 'decimal:2',
             'default_task_rate' => 'decimal:2',
             'commission_rate' => 'decimal:2',
+            'vault_recovery_codes' => 'array',
+            'vault_pin_updated_at' => 'datetime',
+            'vault_recovery_codes_generated_at' => 'datetime',
         ];
     }
 
