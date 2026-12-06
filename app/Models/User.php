@@ -21,7 +21,7 @@ use Illuminate\Database\Eloquent\SoftDeletes;
 
 #[Fillable(['name','job_title', 'email', 'password', 'role', 'salary',
         'default_task_rate', 'commission_type', 'commission_rate',
-        'has_custom_permissions', 'phone','work_type', 'work_start_time', 'work_end_time', 'daily_work_hours', 'work_start_day', 'work_end_day', 'working_days'])]
+        'has_custom_permissions', 'phone','work_type', 'work_start_time', 'work_end_time', 'daily_work_hours', 'work_start_day', 'work_end_day', 'working_days', 'hire_date', 'probation_ends_at'])]
 #[Hidden(['password', 'remember_token', 'vault_pin', 'vault_recovery_codes'])]
 class User extends Authenticatable
 {
@@ -42,6 +42,8 @@ class User extends Authenticatable
             'work_type' => WorkType::class,
             'daily_work_hours' => 'float',
             'working_days' => 'array',
+            'hire_date' => 'date:Y-m-d',
+            'probation_ends_at' => 'date:Y-m-d',
             'salary' => 'decimal:2',
             'default_task_rate' => 'decimal:2',
             'commission_rate' => 'decimal:2',
@@ -65,24 +67,94 @@ class User extends Authenticatable
     }
 
     /**
+     * استخراج جدول العمل والعطلة الأسبوعية الفعلي للموظف وفق الهرمية الثلاثية:
+     * 1. تخصيص الموظف الشخصي (working_days)
+     * 2. جدول القسم الأساسي أو المحدد (departments.weekend_days)
+     * 3. الإعداد العام للشركة (SystemSetting: weekend_days)
+     *
+     * @return array{
+     *     source: 'employee'|'department'|'company',
+     *     department_id: ?int,
+     *     department_name: ?string,
+     *     working_days: array<int, string>,
+     *     weekend_days: array<int, string>
+     * }
+     */
+    public function getEffectiveSchedule(): array
+    {
+        $allDays = ['saturday', 'sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday'];
+        $normalize = static function ($list) use ($allDays): array {
+            return array_values(array_intersect(
+                $allDays,
+                array_unique(array_map(static fn ($d) => strtolower(trim((string) $d)), (array) $list))
+            ));
+        };
+
+        // 1. تخصيص الموظف الشخصي
+        $customWorking = $normalize($this->working_days ?? []);
+        if (!empty($customWorking)) {
+            $weekend = array_values(array_diff($allDays, $customWorking));
+            return [
+                'source' => 'employee',
+                'department_id' => null,
+                'department_name' => null,
+                'working_days' => $customWorking,
+                'weekend_days' => $weekend,
+            ];
+        }
+
+        // 2. جدول القسم الأساسي للموظف (ثم الأقسام الأخرى إن لم يحدد الأساسي)
+        $departments = $this->relationLoaded('departments')
+            ? $this->departments
+            : $this->departments()->get(['departments.id', 'departments.name', 'departments.weekend_days']);
+
+        if ($departments->isNotEmpty()) {
+            $ordered = $departments->sortByDesc(fn ($dept) => (bool) ($dept->pivot?->is_primary ?? false));
+            foreach ($ordered as $dept) {
+                $deptWeekends = $normalize($dept->weekend_days ?? []);
+                if (!empty($deptWeekends)) {
+                    $working = array_values(array_diff($allDays, $deptWeekends));
+                    return [
+                        'source' => 'department',
+                        'department_id' => (int) $dept->id,
+                        'department_name' => (string) $dept->name,
+                        'working_days' => $working,
+                        'weekend_days' => $deptWeekends,
+                    ];
+                }
+            }
+        }
+
+        // 3. الإعداد العام للشركة
+        try {
+            $companyWeekends = $normalize(app(\App\Services\SettingService::class)->get('weekend_days', ['friday']));
+        } catch (\Throwable $e) {
+            $companyWeekends = ['friday'];
+        }
+
+        if (empty($companyWeekends)) {
+            $companyWeekends = ['friday'];
+        }
+
+        return [
+            'source' => 'company',
+            'department_id' => null,
+            'department_name' => null,
+            'working_days' => array_values(array_diff($allDays, $companyWeekends)),
+            'weekend_days' => $companyWeekends,
+        ];
+    }
+
+    /**
      * فحص ما إذا كان يوم محدد هو يوم عمل لهذا الموظف
      */
     public function isWorkingDay($date): bool
     {
         $carbon = $date instanceof \Carbon\Carbon ? $date : \Carbon\Carbon::parse($date);
         $dayName = strtolower($carbon->format('l'));
+        $schedule = $this->getEffectiveSchedule();
 
-        $days = $this->working_days;
-        if (empty($days)) {
-            // استرجاع أيام العطلة المعتمدة من إعدادات المنظومة ديناميكياً
-            try {
-                $weekendDays = app(\App\Services\SettingService::class)->get('weekend_days', ['friday']);
-                return !in_array($dayName, array_map('strtolower', (array) $weekendDays));
-            } catch (\Throwable $e) {
-                return $dayName !== 'friday';
-            }
-        }
-        return in_array($dayName, array_map('strtolower', $days));
+        return !in_array($dayName, $schedule['weekend_days'], true);
     }
 
     /**
@@ -225,5 +297,25 @@ class User extends Authenticatable
     public function managedClients()
     {
         return $this->hasMany(Client::class, 'sales_rep_id');
+    }
+
+    public function leaveBalances()
+    {
+        return $this->hasMany(\App\Modules\Leaves\Models\LeaveBalance::class);
+    }
+
+    public function leaveRequests()
+    {
+        return $this->hasMany(\App\Modules\Leaves\Models\LeaveRequest::class);
+    }
+
+    public function attendanceDevices()
+    {
+        return $this->hasMany(\App\Modules\Attendance\Models\AttendanceDevice::class);
+    }
+
+    public function attendanceRecords()
+    {
+        return $this->hasMany(\App\Modules\Attendance\Models\AttendanceRecord::class);
     }
 }

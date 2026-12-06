@@ -8,4 +8,6 @@ return [
     App\Modules\Finance\Providers\FinanceServiceProvider::class,
     App\Modules\Subscriptions\Providers\SubscriptionsServiceProvider::class,
     App\Modules\Pricing\Providers\PricingServiceProvider::class,
+    App\Modules\Leaves\Providers\LeavesServiceProvider::class,
+    App\Modules\Attendance\Providers\AttendanceServiceProvider::class,
 ];

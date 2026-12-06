@@ -97,7 +97,11 @@ class SalaryProcessingService
         $unpaidManagersCount = 0;
         $unpaidEmployeesCount = 0;
 
-        // 4. معالجة موظفي النظام
+        // 4. معالجة الإجازات بدون أجر المعتمدة لهذا الشهر لكل موظف (للاستدلال عند صرف الراتب)
+        $unpaidLeaveDaysByUser = $this->resolveUnpaidLeaveDaysByUser($salaryMonth);
+        $attendanceByUser = $this->resolveAttendanceSummaryByUser($salaryMonth);
+
+        // 5. معالجة موظفي النظام
         foreach ($users as $u) {
             $isManager = $u->isManager();
             if ($isManager) {
@@ -105,6 +109,14 @@ class SalaryProcessingService
             } else {
                 $employeesCount++;
             }
+
+            $unpaidDays = (float) ($unpaidLeaveDaysByUser[$u->id] ?? 0);
+            $dailySalaryRate = $u->salary && (float) $u->salary > 0
+                ? bcdiv((string) $u->salary, '30', 4)
+                : '0.0000';
+            $unpaidDeductionEstimate = $unpaidDays > 0 && bccomp($dailySalaryRate, '0.0000', 4) === 1
+                ? bcmul($dailySalaryRate, number_format($unpaidDays, 2, '.', ''), 2)
+                : '0.00';
 
             $trx = $paidByUser->get($u->id);
 
@@ -130,6 +142,9 @@ class SalaryProcessingService
                     'work_type' => $u->work_type?->value ?? 'onsite',
                     'work_type_label' => $u->work_type?->label() ?? 'من مقر العمل',
                     'base_salary' => $u->salary ? (string) $u->salary : null,
+                    'unpaid_leave_days' => $unpaidDays,
+                    'unpaid_leave_deduction_estimate' => $unpaidDeductionEstimate,
+                    'attendance_summary' => $attendanceByUser[$u->id] ?? null,
                     'is_system_user' => true,
                     'status' => 'paid',
                     'is_paid' => true,
@@ -167,6 +182,9 @@ class SalaryProcessingService
                     'work_type' => $u->work_type?->value ?? 'onsite',
                     'work_type_label' => $u->work_type?->label() ?? 'من مقر العمل',
                     'base_salary' => $u->salary ? (string) $u->salary : null,
+                    'unpaid_leave_days' => $unpaidDays,
+                    'unpaid_leave_deduction_estimate' => $unpaidDeductionEstimate,
+                    'attendance_summary' => $attendanceByUser[$u->id] ?? null,
                     'is_system_user' => true,
                     'status' => 'unpaid',
                     'is_paid' => false,
@@ -462,5 +480,99 @@ class SalaryProcessingService
         $msg .= "— الإدارة المالية | OctoMedia Digital Agency";
 
         return $msg;
+    }
+
+    protected function resolveAttendanceSummaryByUser(string $salaryMonth): array
+    {
+        try {
+            if (!\Illuminate\Support\Facades\Schema::hasTable('attendance_records')) {
+                return [];
+            }
+
+            $summary = app(\App\Modules\Attendance\Services\AttendanceReportingService::class)
+                ->getMonthlySummary($salaryMonth);
+
+            $map = [];
+            foreach ($summary['employees'] ?? [] as $row) {
+                $uid = (int) ($row['user']['id'] ?? 0);
+                if ($uid > 0) {
+                    $map[$uid] = [
+                        'scheduled_working_days' => $row['scheduled_working_days'],
+                        'present_days' => $row['present_days'],
+                        'late_days' => $row['late_days'],
+                        'total_late_minutes' => $row['total_late_minutes'],
+                        'absent_days' => $row['absent_days'],
+                        'paid_leave_days' => $row['paid_leave_days'],
+                        'unpaid_leave_days' => $row['unpaid_leave_days'],
+                        'incomplete_days' => $row['incomplete_days'],
+                        'total_worked_hours' => $row['total_worked_hours'],
+                        'avg_verification_score' => $row['avg_verification_score'],
+                        'unresolved_flags_count' => $row['unresolved_flags_count'],
+                    ];
+                }
+            }
+
+            return $map;
+        } catch (\Throwable $e) {
+            return [];
+        }
+    }
+
+    /**
+     * احتساب أيام الإجازة بدون أجر المعتمدة لكل موظف داخل شهر الراتب المحدد
+     *
+     * @return array<int, float>
+     */
+    protected function resolveUnpaidLeaveDaysByUser(string $salaryMonth): array
+    {
+        try {
+            if (!\Illuminate\Support\Facades\Schema::hasTable('leave_requests')) {
+                return [];
+            }
+
+            $monthStart = \Carbon\Carbon::createFromFormat('Y-m', $salaryMonth)->startOfMonth();
+            $monthEnd = $monthStart->copy()->endOfMonth();
+
+            $requests = \App\Modules\Leaves\Models\LeaveRequest::query()
+                ->where('status', \App\Modules\Leaves\Enums\LeaveRequestStatus::APPROVED->value)
+                ->whereDate('start_date', '<=', $monthEnd->toDateString())
+                ->whereDate('end_date', '>=', $monthStart->toDateString())
+                ->whereHas('leaveType', function ($q) {
+                    $q->where('deduction_source', \App\Modules\Leaves\Enums\LeaveDeductionSource::UNPAID->value)
+                        ->orWhere('is_paid', false);
+                })
+                ->get(['user_id', 'start_date', 'end_date', 'is_half_day', 'working_days_count', 'excluded_days_snapshot']);
+
+            $totals = [];
+            foreach ($requests as $req) {
+                $uid = (int) $req->user_id;
+                $reqStart = \Carbon\Carbon::parse($req->start_date)->startOfDay();
+                $reqEnd = \Carbon\Carbon::parse($req->end_date)->startOfDay();
+
+                // إذا كانت الإجازة بالكامل داخل هذا الشهر، نستخدم القيمة المحفوظة مباشرة (بما فيها نصف اليوم)
+                if ($reqStart->gte($monthStart) && $reqEnd->lte($monthEnd)) {
+                    $daysInMonth = (float) $req->working_days_count;
+                } else {
+                    $winStart = $reqStart->gt($monthStart) ? $reqStart : $monthStart;
+                    $winEnd = $reqEnd->lt($monthEnd) ? $reqEnd : $monthEnd;
+                    $excludedSet = collect($req->excluded_days_snapshot ?? [])->pluck('date')->flip();
+                    $daysInMonth = 0.0;
+                    for ($d = $winStart->copy(); $d->lte($winEnd); $d->addDay()) {
+                        if (!$excludedSet->has($d->format('Y-m-d'))) {
+                            $daysInMonth += 1.0;
+                        }
+                    }
+                    if ($req->is_half_day && $daysInMonth > 0) {
+                        $daysInMonth = 0.5;
+                    }
+                }
+
+                $totals[$uid] = ($totals[$uid] ?? 0.0) + $daysInMonth;
+            }
+
+            return $totals;
+        } catch (\Throwable $e) {
+            return [];
+        }
     }
 }

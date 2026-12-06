@@ -19,3 +19,8 @@ Schedule::command('subscriptions:check-expiries --queue')
     ->dailyAt((string) config('subscriptions.scheduler.daily_check_time', '08:00'))
     ->timezone((string) config('subscriptions.scheduler.timezone', 'Africa/Cairo'))
     ->withoutOverlapping();
+
+Schedule::command('attendance:sweep')
+    ->dailyAt('01:15')
+    ->timezone((string) config('subscriptions.scheduler.timezone', 'Africa/Cairo'))
+    ->withoutOverlapping();

@@ -11,7 +11,14 @@ use Illuminate\Database\Eloquent\SoftDeletes;
 class Department extends Model
 {
     use LogsActivity, SoftDeletes;
-    protected $fillable = ['name', 'description'];
+    protected $fillable = ['name', 'description', 'weekend_days'];
+
+    protected function casts(): array
+    {
+        return [
+            'weekend_days' => 'array',
+        ];
+    }
 
     public function getActivitylogOptions(): LogOptions
     {

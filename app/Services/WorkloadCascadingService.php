@@ -978,7 +978,23 @@ class WorkloadCascadingService
         $monthName = $arabicMonths[(int)$targetCarbon->format('n')] ?? $targetCarbon->format('F');
         $dateFormatted = "{$dayName}، {$targetCarbon->format('j')} {$monthName} {$targetCarbon->format('Y')}";
 
-        $user = User::find($userId);
+        $user = User::with('departments:id,name,weekend_days')->find($userId);
+
+        // جلب الإجازات المعتمدة في تاريخ اليوم لإبرازها في لوحة اليوم
+        $activeLeavesByUser = collect();
+        try {
+            if (\Illuminate\Support\Facades\Schema::hasTable('leave_requests')) {
+                $activeLeavesByUser = \App\Modules\Leaves\Models\LeaveRequest::query()
+                    ->with('leaveType:id,name,color')
+                    ->where('status', \App\Modules\Leaves\Enums\LeaveRequestStatus::APPROVED->value)
+                    ->whereDate('start_date', '<=', $targetDate)
+                    ->whereDate('end_date', '>=', $targetDate)
+                    ->get()
+                    ->keyBy('user_id');
+            }
+        } catch (\Throwable $e) {
+            $activeLeavesByUser = collect();
+        }
 
         // قائمة الموظفين للمدير للتنقل والفلترة السريعة
         $employeesList = [];
@@ -991,6 +1007,7 @@ class WorkloadCascadingService
                     'job_title' => $emp->job_title ?? 'عضو فريق',
                     'role' => is_object($emp->role) ? $emp->role->value : $emp->role,
                     'is_selected' => ($emp->id === $userId),
+                    'is_on_leave' => $activeLeavesByUser->has($emp->id),
                 ];
             }
         }
@@ -1237,6 +1254,8 @@ class WorkloadCascadingService
         $userCapacity = $this->getUserDailyCapacity($user);
         $nextWorkingDay = $this->getNextWorkingDay($targetCarbon, $user)->toDateString();
         $isWorkingDayToday = $user ? $user->isWorkingDay($targetDate) : true;
+        $effectiveSchedule = $user ? $user->getEffectiveSchedule() : ['working_days' => ['saturday', 'sunday', 'monday', 'tuesday', 'wednesday', 'thursday']];
+        $activeLeave = $user ? $activeLeavesByUser->get($user->id) : null;
 
         return [
             'user' => $user ? [
@@ -1247,10 +1266,20 @@ class WorkloadCascadingService
                 'phone' => $user->phone ?? null,
                 'work_start_day' => $user->work_start_day ?? 'saturday',
                 'work_end_day' => $user->work_end_day ?? 'thursday',
-                'working_days' => $user->working_days ?? ['saturday', 'sunday', 'monday', 'tuesday', 'wednesday', 'thursday'],
+                'working_days' => $effectiveSchedule['working_days'],
                 'work_start_time' => $user->work_start_time ? substr($user->work_start_time, 0, 5) : '09:00',
                 'work_end_time' => $user->work_end_time ? substr($user->work_end_time, 0, 5) : '17:00',
                 'daily_work_hours' => $userCapacity,
+            ] : null,
+            'active_leave' => $activeLeave ? [
+                'id' => $activeLeave->id,
+                'request_number' => $activeLeave->request_number,
+                'leave_type_name' => $activeLeave->leaveType?->name ?? 'إجازة معتمدة',
+                'leave_type_color' => $activeLeave->leaveType?->color ?? '#38bdf8',
+                'start_date' => $activeLeave->start_date?->format('Y-m-d'),
+                'end_date' => $activeLeave->end_date?->format('Y-m-d'),
+                'is_half_day' => (bool) $activeLeave->is_half_day,
+                'half_day_period_label' => $activeLeave->half_day_period?->labelAr(),
             ] : null,
             'employees_list' => $employeesList,
             'is_manager' => $isManager,
@@ -1265,6 +1294,7 @@ class WorkloadCascadingService
                 'overload_hours' => max(0.0, round($roundedTotal - $userCapacity, 2)),
                 'is_overloaded' => ($roundedTotal > ($userCapacity * ((float) app(\App\Services\SettingService::class)->get('overload_threshold_percentage', 100) / 100.0))),
                 'is_working_day_today' => $isWorkingDayToday,
+                'is_on_leave_today' => (bool) $activeLeave,
                 'next_working_day' => $nextWorkingDay,
                 'total_tasks_count' => count($timelineItems),
                 'completed_tasks_count' => count(array_filter($timelineItems, fn($t) => $t['is_completed'])),
