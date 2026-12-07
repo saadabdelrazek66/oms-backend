@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\ContentPlanRequest;
 use App\Models\ContentPlan;
 use App\Models\User; // تمت الإضافة لجلب المديرين
+use App\Services\CatalogCache;
 use App\Services\ContentPlanService;
 use App\Rules\ValidDriveFileLink;
 use App\Enums\DriveLinkType;
@@ -25,17 +26,40 @@ class ContentPlanController extends Controller
     {
         $user = $request->user();
 
-        $query = ContentPlan::active()->with([
-            'users:id,name,phone,role,job_title',
-            'client:id,name,phones,group_links,logo',
-            'client.driveLinks:id,client_id,title,url',
-            'client.contacts:id,client_id,contact_name,contact_method,contact_details',
-            'reviewHistories:id,content_plan_id,reviewer_id,action,notes,created_at',
-            'reviewHistories.reviewer:id,name',
-            'clientFollowUps:id,content_plan_id,user_id,content,image_path,created_at',
-            'clientFollowUps.user:id,name',
-            'items:id,content_plan_id,plan_item_estimate_id,item_name,quantity,hours_per_unit,total_hours'
-        ]);
+        $query = ContentPlan::active()
+            ->select([
+                'id',
+                'name',
+                'client_id',
+                'plan_type',
+                'total_estimated_hours',
+                'start_date',
+                'end_date',
+                'planned_initial_delivery_date',
+                'actual_initial_delivery_date',
+                'requires_review',
+                'status',
+                'is_recurring',
+                'allow_client_notify_by_employee',
+                'client_approved_at',
+                'required_brief_fields',
+                'planned_delivery_date',
+                'actual_delivery_date',
+                'planned_review_date',
+                'actual_review_date',
+                'final_link',
+                'reference_links',
+                'notes',
+                'created_at',
+            ])
+            ->with([
+                'users:id,name,phone,role,job_title',
+                'client:id,name,phones,group_links,logo',
+                'client.driveLinks:id,client_id,title,url',
+                'client.contacts:id,client_id,contact_name,contact_method,contact_details',
+                'items:id,content_plan_id,plan_item_estimate_id,item_name,quantity,hours_per_unit,total_hours',
+            ])
+            ->withCount(['reviewHistories', 'clientFollowUps']);
 
         $userRole = is_object($user->role) ? ($user->role->value ?? '') : (string)($user->role ?? '');
         $isManager = in_array($userRole, ['manager', 'admin']) || ($user->job_title === 'Account Manager');
@@ -121,6 +145,9 @@ class ContentPlanController extends Controller
                 'final_delivery_link' => $finalFolder ? ($finalFolder->url ?? $finalFolder->link) : null,
             ];
 
+            // Folders are already projected above; drop duplicate nested driveLinks from card payload.
+            $plan->client?->unsetRelation('driveLinks');
+
             return $plan;
         });
 
@@ -144,7 +171,11 @@ class ContentPlanController extends Controller
             'client:id,name,phones,group_links,logo',
             'client.driveLinks:id,client_id,title,url',
             'client.contacts:id,client_id,contact_name,contact_method,contact_details',
-            'items:id,content_plan_id,plan_item_estimate_id,item_name,quantity,hours_per_unit,total_hours'
+            'reviewHistories:id,content_plan_id,reviewer_id,action,notes,created_at',
+            'reviewHistories.reviewer:id,name',
+            'clientFollowUps:id,content_plan_id,user_id,content,image_path,created_at',
+            'clientFollowUps.user:id,name',
+            'items:id,content_plan_id,plan_item_estimate_id,item_name,quantity,hours_per_unit,total_hours',
         ]);
 
         $driveLinks = $content_plan->client?->driveLinks;
@@ -155,6 +186,8 @@ class ContentPlanController extends Controller
             'review_link' => $reviewFolder ? ($reviewFolder->url ?? $reviewFolder->link) : null,
             'final_delivery_link' => $finalFolder ? ($finalFolder->url ?? $finalFolder->link) : null,
         ];
+
+        $content_plan->client?->unsetRelation('driveLinks');
 
         return response()->json([
             'data' => $content_plan
@@ -170,25 +203,34 @@ class ContentPlanController extends Controller
         $userRole = is_object($user->role) ? ($user->role->value ?? '') : (string)($user->role ?? '');
         $isManager = in_array($userRole, ['manager', 'admin']) || ($user->job_title === 'Account Manager');
 
-        $query = ContentPlan::active()
-            ->select(['id', 'name', 'client_id', 'plan_type', 'start_date', 'end_date', 'client_approved_at'])
-            ->with(['client:id,name']);
+        $variant = $isManager ? 'mgr' : ('u_' . $user->id);
 
-        if (!$isManager && $userRole === 'employee') {
-            $query->where(function ($q) use ($user) {
-                $q->whereHas('users', fn ($uq) => $uq->where('users.id', $user->id))
-                    ->orWhereHas('posts', function ($pq) use ($user) {
-                        $pq->where('designer_id', $user->id)
-                            ->orWhereJsonContains('reviewer_ids', $user->id)
-                            ->orWhereJsonContains('reviewer_ids', (string) $user->id);
+        $plans = CatalogCache::rememberVersioned(
+            CatalogCache::DOMAIN_CONTENT_PLANS_OPTIONS,
+            $variant,
+            300,
+            function () use ($user, $userRole, $isManager) {
+                $query = ContentPlan::active()
+                    ->select(['id', 'name', 'client_id', 'plan_type', 'start_date', 'end_date', 'client_approved_at'])
+                    ->with(['client:id,name']);
+
+                if (!$isManager && $userRole === 'employee') {
+                    $query->where(function ($q) use ($user) {
+                        $q->whereHas('users', fn ($uq) => $uq->where('users.id', $user->id))
+                            ->orWhereHas('posts', function ($pq) use ($user) {
+                                $pq->where('designer_id', $user->id)
+                                    ->orWhereJsonContains('reviewer_ids', $user->id)
+                                    ->orWhereJsonContains('reviewer_ids', (string) $user->id);
+                            });
                     });
-            });
-        }
+                }
 
-        $plans = $query->orderBy('id', 'desc')->get()->each(function ($plan) {
-            $plan->makeHidden(['is_client_approved', 'client_approved_at']);
-            $plan->client?->makeHidden('logo_url');
-        });
+                return $query->orderBy('id', 'desc')->get()->each(function ($plan) {
+                    $plan->makeHidden(['is_client_approved', 'client_approved_at']);
+                    $plan->client?->makeHidden('logo_url');
+                })->toArray();
+            }
+        );
 
         return response()->json([
             'status' => 'success',
@@ -492,13 +534,26 @@ class ContentPlanController extends Controller
             return response()->json(['message' => 'صلاحية الاستنساخ مخصصة للمدير أو مدير الحسابات فقط.'], 403);
         }
 
-        $validated = $request->validate([
+        $validator = \Illuminate\Support\Facades\Validator::make($request->all(), [
             'start_date' => 'required|date',
             'end_date' => 'required|date|after_or_equal:start_date',
-            'planned_delivery_date' => 'required|date|before_or_equal:start_date',
-            'planned_review_date' => 'nullable|date|before_or_equal:planned_delivery_date',
-            'planned_initial_delivery_date' => 'nullable|date|before_or_equal:planned_review_date', 
+            'planned_delivery_date' => 'required|date',
+            'planned_review_date' => ($contentPlan->requires_review ? 'required|' : 'nullable|') . 'date',
+            'planned_initial_delivery_date' => 'nullable|date',
         ]);
+
+        $validator->after(function ($v) use ($request, $contentPlan) {
+            if ($v->errors()->isNotEmpty()) {
+                return;
+            }
+            \App\Http\Requests\ContentPlanRequest::validateScheduleDeadlines(
+                $v,
+                $request->all(),
+                (bool) $contentPlan->requires_review
+            );
+        });
+
+        $validated = $validator->validate();
 
         $newPlan = $contentPlan->replicate();
 

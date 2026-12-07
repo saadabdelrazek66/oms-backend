@@ -18,7 +18,18 @@ class SystemLogController extends Controller
             return response()->json(['message' => 'غير مصرح لك بالوصول لسجل النظام.'], 403);
         }
 
-        $query = Activity::with('causer')->latest();
+        $query = Activity::with('causer:id,name,role')
+            ->select([
+                'id',
+                'log_name',
+                'description',
+                'event',
+                'causer_type',
+                'causer_id',
+                'properties',
+                'created_at',
+            ])
+            ->latest();
 
         // فلتر باسم الموظف
         if ($request->filled('user_id')) {
@@ -50,9 +61,15 @@ class SystemLogController extends Controller
             ]);
         }
 
-        $logs = $query->paginate(20);
+        $perPage = min(50, max(5, (int) $request->input('per_page', 20)));
+        $logs = $query->paginate($perPage);
 
         $logs->getCollection()->transform(function ($log) {
+            $props = $log->properties;
+            $hasDetails = $props instanceof \Illuminate\Support\Collection
+                ? $props->isNotEmpty()
+                : !empty($props);
+
             return [
                 'id' => $log->id,
                 'description' => $log->description,
@@ -61,7 +78,7 @@ class SystemLogController extends Controller
                 'causer' => $log->causer ? $log->causer->name : 'النظام',
                 'causer_role' => $log->causer ? $log->causer->role : 'system', // إرجاع الدور للفرونت
                 'causer_id' => $log->causer_id,
-                'properties' => $log->properties,
+                'has_details' => $hasDetails,
                 'created_at' => $log->created_at->format('Y-m-d h:i:s A'),
                 'time_human' => $log->created_at->diffForHumans(),
             ];
@@ -70,6 +87,35 @@ class SystemLogController extends Controller
         return response()->json([
             'status' => 'success',
             'data' => $logs
+        ]);
+    }
+
+    /**
+     * عرض التفاصيل الكاملة لسجل واحد عند فتح نافذة التفاصيل
+     */
+    public function show(Request $request, int $id): JsonResponse
+    {
+        if (!$request->user()->isManager() && !$request->user()->hasPermission('logs.view')) {
+            return response()->json(['message' => 'غير مصرح لك بالوصول لسجل النظام.'], 403);
+        }
+
+        $log = Activity::with('causer:id,name,role')->findOrFail($id);
+
+        return response()->json([
+            'status' => 'success',
+            'data' => [
+                'id' => $log->id,
+                'description' => $log->description,
+                'module' => $log->log_name,
+                'event' => $log->event ?? 'custom',
+                'causer' => $log->causer ? $log->causer->name : 'النظام',
+                'causer_role' => $log->causer ? $log->causer->role : 'system',
+                'causer_id' => $log->causer_id,
+                'properties' => $log->properties,
+                'has_details' => true,
+                'created_at' => $log->created_at->format('Y-m-d h:i:s A'),
+                'time_human' => $log->created_at->diffForHumans(),
+            ],
         ]);
     }
 

@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Services\CatalogCache;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Spatie\Activitylog\Traits\LogsActivity;
@@ -54,6 +55,13 @@ class Task extends Model
             ->dontSubmitEmptyLogs()
             ->useLogName('Task')
             ->setDescriptionForEvent(fn(string $eventName) => "قام المستخدم بـ {$eventName} المهمة");
+    }
+
+    protected static function booted(): void
+    {
+        $invalidate = static fn () => CatalogCache::bump(CatalogCache::DOMAIN_MANAGER_DASHBOARD);
+        static::saved($invalidate);
+        static::deleted($invalidate);
     }
 
     public function project()

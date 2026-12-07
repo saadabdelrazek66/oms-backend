@@ -35,8 +35,51 @@ class PlanPostController extends Controller
             ->where('task_role', 'responsible')
             ->exists();
 
-        // نبدأ الاستعلام (استبعاد المنشورات المؤرشفة)
-        $query = $plan->posts()->active();
+        // نبدأ الاستعلام (استبعاد المنشورات المؤرشفة) وتحديد الأعمدة اللازمة للوحة فقط
+        $query = $plan->posts()->active()->select([
+            'id',
+            'locked_fields',
+            'content_plan_id',
+            'target_date',
+            'is_urgent',
+            'is_displaced',
+            'original_deadline',
+            'displaced_reason',
+            'estimated_hours',
+            'designer_id',
+            'reviewer_ids',
+            'execution_started_at',
+            'delivery_links',
+            'delivered_at',
+            'final_delivery_link',
+            'final_delivered_at',
+            'reviewers_statuses',
+            'review_status',
+            'department_approved_at',
+            'manager_review_status',
+            'manager_approved_at',
+            'manager_rejection_history',
+            'rejection_history',
+            'deadline',
+            'actual_publish_status',
+            'published_links',
+            'publishing_time',
+            'publishing_platform',
+            'finance_status',
+            'finance_cost',
+            'finance_days',
+            'ad_platform',
+            'post_type',
+            'objective',
+            'detailed_idea',
+            'caption',
+            'tov',
+            'call_to_action',
+            'hashtags',
+            'reference_link',
+            'notes',
+            'created_at',
+        ]);
 
         // 2. تطبيق فلتر الصفوف (اللوجيك الأمني)
         if (!$isManager && !$isResponsible) {
@@ -132,6 +175,100 @@ class PlanPostController extends Controller
         return response()->json([
             'message' => 'تم إضافة صف جديد',
             'data' => $post->load(['designer:id,name', 'reviewer:id,name'])
+        ]);
+    }
+
+    /**
+     * عرض تفاصيل منشور واحد للمعاينة السريعة مع التحقق من الصلاحية
+     */
+    public function show(PlanPost $post)
+    {
+        $user = auth()->user();
+        $isManager = $user->isManager() || $user->hasPermission('workload.manage');
+        $reviewerIds = is_array($post->reviewer_ids) ? array_map('intval', $post->reviewer_ids) : [];
+        $isDesigner = (int) $post->designer_id === (int) $user->id;
+        $isReviewer = in_array((int) $user->id, $reviewerIds, true);
+        $isMediaBuyerAllowed = ($user->job_title === 'Media Buyer') && $post->finance_status === 'ممول';
+        $isPlanMember = $post->content_plan_id
+            ? DB::table('content_plan_user')
+                ->where('content_plan_id', $post->content_plan_id)
+                ->where('user_id', $user->id)
+                ->exists()
+            : false;
+
+        if (!$isManager && !$isPlanMember && !$isDesigner && !$isReviewer && !$isMediaBuyerAllowed) {
+            return response()->json([
+                'message' => 'غير مصرح لك بعرض تفاصيل هذا المنشور.',
+            ], 403);
+        }
+
+        $post->loadMissing(['contentPlan:id,name,client_id', 'contentPlan.client:id,name', 'designer:id,name']);
+
+        $reviewerNames = !empty($reviewerIds)
+            ? User::whereIn('id', $reviewerIds)->pluck('name')->values()->all()
+            : [];
+
+        $rejectionTimeline = [];
+        foreach ((array) ($post->manager_rejection_history ?? []) as $entry) {
+            if (is_array($entry)) {
+                $rejectionTimeline[] = [
+                    'scope' => 'manager',
+                    'scope_label' => 'رفض المدير',
+                    'reason' => $entry['reason'] ?? '',
+                    'reviewer_name' => $entry['reviewer_name'] ?? 'المدير',
+                    'date' => $entry['date'] ?? null,
+                ];
+            }
+        }
+        foreach ((array) ($post->rejection_history ?? []) as $entry) {
+            if (is_array($entry)) {
+                $rejectionTimeline[] = [
+                    'scope' => 'department',
+                    'scope_label' => 'رفض القسم',
+                    'reason' => $entry['reason'] ?? '',
+                    'reviewer_name' => $entry['reviewer_name'] ?? 'المراجع',
+                    'date' => $entry['date'] ?? null,
+                ];
+            }
+        }
+        usort($rejectionTimeline, fn ($a, $b) => strcmp((string) ($b['date'] ?? ''), (string) ($a['date'] ?? '')));
+
+        $estimatedHours = app(\App\Services\WorkloadCascadingService::class)->getPostEstimatedHours($post);
+
+        return response()->json([
+            'success' => true,
+            'data' => [
+                'id' => $post->id,
+                'content_plan_id' => $post->content_plan_id,
+                'plan_name' => $post->contentPlan?->name ?? 'خطة غير محددة',
+                'client_name' => $post->contentPlan?->client?->name ?? '',
+                'post_type' => $post->post_type,
+                'publishing_platform' => $post->publishing_platform,
+                'target_date' => $post->target_date?->format('Y-m-d'),
+                'deadline' => $post->deadline?->format('Y-m-d H:i:s'),
+                'estimated_hours' => $estimatedHours,
+                'is_urgent' => (bool) $post->is_urgent,
+                'designer_id' => $post->designer_id,
+                'designer_name' => $post->designer?->name ?? 'غير محدد',
+                'reviewer_names' => $reviewerNames,
+                'objective' => $post->objective,
+                'detailed_idea' => $post->detailed_idea,
+                'caption' => $post->caption,
+                'tov' => $post->tov,
+                'call_to_action' => $post->call_to_action,
+                'hashtags' => $post->hashtags,
+                'notes' => $post->notes,
+                'reference_link' => $post->reference_link,
+                'delivery_links' => $post->delivery_links,
+                'final_delivery_link' => $post->final_delivery_link,
+                'published_links' => $post->published_links,
+                'delivered_at' => $post->delivered_at?->format('Y-m-d H:i:s'),
+                'final_delivered_at' => $post->final_delivered_at?->format('Y-m-d H:i:s'),
+                'review_status' => $post->review_status,
+                'manager_review_status' => $post->manager_review_status,
+                'actual_publish_status' => $post->actual_publish_status,
+                'rejection_timeline' => $rejectionTimeline,
+            ],
         ]);
     }
 
@@ -1210,28 +1347,60 @@ class PlanPostController extends Controller
     public function getUserTasks(Request $request)
     {
         $user = auth()->user();
-        $isManager = $user->role->value === 'manager';
+        $isManager = $user->isManager() || $user->hasPermission('workload.manage');
 
         // --- 1. اللوجيك الأمني لتحديد الموظف المستهدف ---
         $targetUserId = ($isManager && $request->filled('user_id')) ? (int) $request->user_id : $user->id;
 
         // جلب بيانات الموظف المستهدف لمعرفة مسماه الوظيفي (سواء كان هو نفسه أو مدير يستعرض مهامه)
         $targetUser = ($targetUserId === $user->id) ? $user : \App\Models\User::find($targetUserId);
+        if (!$targetUser) {
+            $targetUser = $user;
+            $targetUserId = $user->id;
+        }
         $isMediaBuyer = $targetUser && $targetUser->job_title === 'Media Buyer';
 
         // --- 2. بناء الاستعلام الأساسي للأدوار (مع جلب علاقة الخطة لاسمها واستبعاد المؤرشف) ---
-        $query = PlanPost::operationalActive()
+        $baseScopeQuery = PlanPost::operationalActive();
+
+        if ($isMediaBuyer) {
+            // 🔴 إذا كان الموظف Media Buyer: نجلب له كل المنشورات الممولة فقط (بصرف النظر عن التكليف)
+            $baseScopeQuery->where('finance_status', 'ممول');
+        } else {
+            // 🔵 باقي الموظفين: نجلب لهم المهام التي تم تكليفهم بها كمنفذين أو مراجعين
+            $baseScopeQuery->where(function ($q) use ($targetUserId) {
+                $q->where('designer_id', $targetUserId)
+                    ->orWhereJsonContains('reviewer_ids', (string) $targetUserId)
+                    ->orWhereJsonContains('reviewer_ids', (int) $targetUserId);
+            });
+        }
+
+        // فلتر الدور الاختياري (منفذ / مراجع)
+        if ($request->filled('role_filter') && !$isMediaBuyer) {
+            if ($request->role_filter === 'designer') {
+                $baseScopeQuery->where('designer_id', $targetUserId);
+            } elseif ($request->role_filter === 'reviewer') {
+                $baseScopeQuery->where(function ($q) use ($targetUserId) {
+                    $q->whereJsonContains('reviewer_ids', (string) $targetUserId)
+                      ->orWhereJsonContains('reviewer_ids', (int) $targetUserId);
+                });
+            }
+        }
+
+        $query = (clone $baseScopeQuery)
             ->select([
                 'id',
                 'content_plan_id',
                 'designer_id',
                 'reviewer_ids',
+                'reviewers_statuses',
                 'post_type',
                 'publishing_platform',
                 'is_urgent',
                 'is_displaced',
                 'original_deadline',
                 'displaced_reason',
+                'target_date',
                 'deadline',
                 'execution_started_at',
                 'delivered_at',
@@ -1242,28 +1411,37 @@ class PlanPostController extends Controller
                 'estimated_hours',
                 'created_at',
             ])
-            ->with('contentPlan:id,name');
-
-        if ($isMediaBuyer) {
-            // 🔴 إذا كان الموظف Media Buyer: نجلب له كل المنشورات الممولة فقط (بصرف النظر عن التكليف)
-            $query->where('finance_status', 'ممول');
-        } else {
-            // 🔵 باقي الموظفين: نجلب لهم المهام التي تم تكليفهم بها كمنفذين أو مراجعين
-            $query->where(function ($q) use ($targetUserId) {
-                $q->where('designer_id', $targetUserId)
-                    ->orWhereJsonContains('reviewer_ids', (string) $targetUserId)
-                    ->orWhereJsonContains('reviewer_ids', (int) $targetUserId);
-            });
-        }
+            ->with(['contentPlan:id,name,client_id', 'contentPlan.client:id,name']);
 
         // --- 3. تطبيق الفلاتر الشاملة (Filters) ---
 
-        // أ. موقف التسليم
+        // أ. موقف التسليم (الرفض يتطلب إعادة تسليم لذا يتبع قيد التسليم لا المسلمة)
         if ($request->filled('delivery_status')) {
-            if ($request->delivery_status === 'delivered')
-                $query->whereNotNull('delivered_at');
-            elseif ($request->delivery_status === 'pending')
-                $query->whereNull('delivered_at');
+            if ($request->delivery_status === 'delivered') {
+                $query->where(function ($q) {
+                    $q->whereNotNull('final_delivered_at')
+                      ->orWhere('actual_publish_status', 'تم النشر')
+                      ->orWhere(function ($sub) {
+                          $sub->whereNotNull('delivered_at')
+                              ->where(function ($r) {
+                                  $r->whereNull('manager_review_status')->orWhere('manager_review_status', '!=', 'مرفوض');
+                              })
+                              ->where(function ($r) {
+                                  $r->whereNull('review_status')->orWhere('review_status', '!=', 'مرفوض');
+                              });
+                      });
+                });
+            } elseif ($request->delivery_status === 'pending') {
+                $query->whereNull('final_delivered_at')
+                    ->where(function ($q) {
+                        $q->whereNull('actual_publish_status')->orWhere('actual_publish_status', '!=', 'تم النشر');
+                    })
+                    ->where(function ($q) {
+                        $q->whereNull('delivered_at')
+                          ->orWhere('manager_review_status', 'مرفوض')
+                          ->orWhere('review_status', 'مرفوض');
+                    });
+            }
         }
 
         // ب. حالة مراجعة القسم
@@ -1291,12 +1469,12 @@ class PlanPostController extends Controller
             $query->where('content_plan_id', $request->content_plan_id);
         }
 
-        // ز. فلتر النطاق الزمني للديدلاين (من - إلى)
+        // ز. فلتر النطاق الزمني للديدلاين (من - إلى) مع الرجوع لـ target_date عند غياب deadline
         if ($request->filled('deadline_from')) {
-            $query->whereDate('deadline', '>=', $request->deadline_from);
+            $query->whereRaw('DATE(COALESCE(deadline, target_date)) >= ?', [$request->deadline_from]);
         }
         if ($request->filled('deadline_to')) {
-            $query->whereDate('deadline', '<=', $request->deadline_to);
+            $query->whereRaw('DATE(COALESCE(deadline, target_date)) <= ?', [$request->deadline_to]);
         }
 
         // ح. البحث النصي عبر المنشور أو المنصة أو اسم الخطة
@@ -1314,6 +1492,118 @@ class PlanPostController extends Controller
             });
         }
 
+        // --- 3.5 حساب الإحصائيات الإجمالية الدقيقة لكل الصفوف المطابقة قبل تطبيق quick_tab ---
+        $now = \Carbon\Carbon::now();
+        $statsRows = (clone $query)->get([
+            'id',
+            'designer_id',
+            'reviewer_ids',
+            'reviewers_statuses',
+            'is_urgent',
+            'target_date',
+            'deadline',
+            'delivered_at',
+            'final_delivered_at',
+            'actual_publish_status',
+            'review_status',
+            'manager_review_status',
+        ]);
+
+        $stats = [
+            'total' => $statsRows->count(),
+            'delivered' => 0,
+            'pending_delivery' => 0,
+            'rejected' => 0,
+            'overdue' => 0,
+            'needs_my_review' => 0,
+            'urgent' => 0,
+            'needs_attention' => 0,
+        ];
+        $needsMyReviewIds = [];
+        $needsAttentionIds = [];
+
+        foreach ($statsRows as $row) {
+            $isCompletedOrPublished = !is_null($row->final_delivered_at) || $row->actual_publish_status === 'تم النشر';
+            $isRejected = !$isCompletedOrPublished && ($row->manager_review_status === 'مرفوض' || $row->review_status === 'مرفوض');
+            $isDeliveredEffective = ($isCompletedOrPublished || !is_null($row->delivered_at)) && !$isRejected;
+
+            if ($isDeliveredEffective) {
+                $stats['delivered']++;
+            } else {
+                $stats['pending_delivery']++;
+            }
+
+            if ($isRejected) {
+                $stats['rejected']++;
+            }
+
+            $effectiveDeadline = $row->deadline ?? ($row->target_date ? \Carbon\Carbon::parse($row->target_date)->endOfDay() : null);
+            $isOverdue = !$isCompletedOrPublished && is_null($row->delivered_at) && $effectiveDeadline && \Carbon\Carbon::parse($effectiveDeadline)->lt($now);
+            if ($isOverdue) {
+                $stats['overdue']++;
+            }
+
+            if ((bool) $row->is_urgent) {
+                $stats['urgent']++;
+            }
+
+            if ($isRejected || $isOverdue) {
+                $stats['needs_attention']++;
+                $needsAttentionIds[] = $row->id;
+            }
+
+            $reviewerIdsList = is_array($row->reviewer_ids) ? array_map('intval', $row->reviewer_ids) : [];
+            $isRowReviewer = in_array((int) $targetUserId, $reviewerIdsList, true);
+            if ($isRowReviewer && !is_null($row->delivered_at) && !$isCompletedOrPublished && !$isRejected && $row->manager_review_status !== 'معتمد') {
+                $statusesMap = is_array($row->reviewers_statuses) ? $row->reviewers_statuses : [];
+                $myReviewStatus = $statusesMap[(string) $targetUserId] ?? $statusesMap[(int) $targetUserId] ?? null;
+                if (!in_array($myReviewStatus, ['معتمد', 'مرفوض'], true)) {
+                    $stats['needs_my_review']++;
+                    $needsMyReviewIds[] = $row->id;
+                }
+            }
+        }
+
+        // تنبيه بوجود مهام متأخرة أو مرفوضة خارج نطاق التاريخ المختار (مثل الشهر السابق)
+        $outsideRangeAttentionCount = 0;
+        if ($request->filled('deadline_from')) {
+            $outsideQuery = (clone $baseScopeQuery)
+                ->whereRaw('DATE(COALESCE(deadline, target_date)) < ?', [$request->deadline_from])
+                ->whereNull('final_delivered_at')
+                ->where(function ($q) {
+                    $q->whereNull('actual_publish_status')->orWhere('actual_publish_status', '!=', 'تم النشر');
+                })
+                ->where(function ($q) use ($now) {
+                    $q->where('manager_review_status', 'مرفوض')
+                      ->orWhere('review_status', 'مرفوض')
+                      ->orWhere(function ($sub) use ($now) {
+                          $sub->whereNull('delivered_at')
+                              ->whereRaw('COALESCE(deadline, target_date) < ?', [$now->toDateTimeString()]);
+                      });
+                });
+            $outsideRangeAttentionCount = $outsideQuery->count();
+        }
+
+        // تطبيق فلتر التبويب السريع (quick_tab)
+        $quickTab = (string) $request->input('quick_tab', 'all');
+        if ($quickTab === 'needs_attention') {
+            $query->whereIn('id', !empty($needsAttentionIds) ? $needsAttentionIds : [0]);
+        } elseif ($quickTab === 'urgent') {
+            $query->where('is_urgent', true);
+        } elseif ($quickTab === 'pending_delivery') {
+            $query->whereNull('final_delivered_at')
+                ->where(function ($q) {
+                    $q->whereNull('actual_publish_status')->orWhere('actual_publish_status', '!=', 'تم النشر');
+                })
+                ->where(function ($q) {
+                    $q->whereNull('delivered_at')
+                      ->orWhere('manager_review_status', 'مرفوض')
+                      ->orWhere('review_status', 'مرفوض');
+                });
+        } elseif ($quickTab === 'needs_review') {
+            $query->whereIn('id', !empty($needsMyReviewIds) ? $needsMyReviewIds : [0]);
+        }
+
         // --- 4. الترتيب الذكي (Smart Sorting) ---
         // الترتيب الافتراضي:
         // 1. المرفوض أولاً (لأنه يحتاج تعديل فوري)
@@ -1326,8 +1616,8 @@ class PlanPostController extends Controller
                 ELSE 3
             END
         ")
-            ->orderByRaw('deadline IS NULL') // التي بلا ديدلاين في الأسفل
-            ->orderBy('deadline', 'asc');
+            ->orderByRaw('COALESCE(deadline, target_date) IS NULL') // التي بلا ديدلاين في الأسفل
+            ->orderByRaw('COALESCE(deadline, target_date) asc');
 
         // --- 5. التقسيم لصفحات (Pagination) ---
         $tasks = $query->paginate(12);
@@ -1335,18 +1625,19 @@ class PlanPostController extends Controller
         // --- 6. جلب أسماء الأطراف بذكاء ---
         $userIds = collect();
         foreach ($tasks->items() as $task) {
-            if ($task->designer_id)
+            if ($task->designer_id) {
                 $userIds->push($task->designer_id);
+            }
             if (!empty($task->reviewer_ids) && is_array($task->reviewer_ids)) {
-                foreach ($task->reviewer_ids as $rId)
+                foreach ($task->reviewer_ids as $rId) {
                     $userIds->push($rId);
+                }
             }
         }
         $userIds = $userIds->unique()->filter();
         $usersMap = \App\Models\User::whereIn('id', $userIds)->pluck('name', 'id');
 
         // --- 7. حقن البيانات الإضافية والشارات الذكية (Smart Badges) ---
-        $now = \Carbon\Carbon::now();
         $todayStr = \Carbon\Carbon::today()->toDateString();
         $postIds = collect($tasks->items())->pluck('id')->all();
         $allocsByPost = !empty($postIds)
@@ -1357,29 +1648,107 @@ class PlanPostController extends Controller
                 ->groupBy('allocatable_id')
             : collect();
         $workloadService = app(\App\Services\WorkloadCascadingService::class);
+        $estimatesCache = \App\Models\PlanItemEstimate::all(['name', 'estimated_hours']);
 
-        $tasks->getCollection()->transform(function ($task) use ($usersMap, $now, $todayStr, $allocsByPost, $workloadService) {
-            // إضافة الأسماء
+        // جلب ملخص الهدف وأسباب الرفض للصفوف الـ 12 المعروضة فقط دون تضخيم استجابة القائمة بأعمدة النصوص الثقيلة
+        $extraMetaByPost = !empty($postIds)
+            ? PlanPost::whereIn('id', $postIds)
+                ->get(['id', 'objective', 'rejection_history', 'manager_rejection_history'])
+                ->keyBy('id')
+            : collect();
+
+        $availablePostTypes = collect()
+            ->concat($estimatesCache->pluck('name'))
+            ->concat((clone $baseScopeQuery)->whereNotNull('post_type')->distinct()->pluck('post_type'))
+            ->map(fn ($t) => trim((string) $t))
+            ->filter(fn ($t) => $t !== '')
+            ->unique()
+            ->sort()
+            ->values()
+            ->all();
+
+        $tasks->getCollection()->transform(function ($task) use (
+            $usersMap, $now, $todayStr, $allocsByPost, $workloadService, $estimatesCache,
+            $extraMetaByPost, $targetUserId, $isMediaBuyer
+        ) {
+            // إضافة الأسماء والدور الفعلي في المنشور
             $task->designer_name = $usersMap[$task->designer_id] ?? 'غير معروف';
             $revNames = [];
+            $reviewerIdsList = is_array($task->reviewer_ids) ? array_map('intval', $task->reviewer_ids) : [];
             if (!empty($task->reviewer_ids) && is_array($task->reviewer_ids)) {
                 foreach ($task->reviewer_ids as $rId) {
-                    if (isset($usersMap[$rId]))
+                    if (isset($usersMap[$rId])) {
                         $revNames[] = $usersMap[$rId];
+                    }
                 }
             }
             $task->reviewer_names = $revNames;
 
-            // اسم الخطة
+            if ((int) $task->designer_id === (int) $targetUserId) {
+                $task->role_in_post = 'designer';
+            } elseif (in_array((int) $targetUserId, $reviewerIdsList, true)) {
+                $task->role_in_post = 'reviewer';
+            } elseif ($isMediaBuyer) {
+                $task->role_in_post = 'media_buyer';
+            } else {
+                $task->role_in_post = 'observer';
+            }
+
+            $statusesMap = is_array($task->reviewers_statuses) ? $task->reviewers_statuses : [];
+            $task->my_review_status = ($task->role_in_post === 'reviewer')
+                ? ($statusesMap[(string) $targetUserId] ?? $statusesMap[(int) $targetUserId] ?? 'قيد الانتظار')
+                : null;
+
+            // اسم الخطة واسم العميل
             $task->plan_name = $task->contentPlan ? $task->contentPlan->name : 'خطة غير محددة';
+            $task->client_name = $task->contentPlan?->client?->name ?? '';
+
+            // استخلاص حالة الرفض وآخر سبب رفض + مقتطف الهدف دون إرجاع الحقول الثقيلة
+            $isCompletedOrPublished = !is_null($task->final_delivered_at) || $task->actual_publish_status === 'تم النشر';
+            $isRejected = !$isCompletedOrPublished && ($task->manager_review_status === 'مرفوض' || $task->review_status === 'مرفوض');
+            $task->is_rejected = $isRejected;
+            $task->needs_resubmission = $isRejected && !is_null($task->delivered_at);
+
+            $extraMeta = $extraMetaByPost->get($task->id);
+            $objText = trim((string) ($extraMeta?->objective ?? ''));
+            $task->objective_excerpt = $objText !== '' ? \Illuminate\Support\Str::limit(strip_tags($objText), 90) : null;
+
+            $latestRejection = null;
+            if ($isRejected && $extraMeta) {
+                $mgrHist = is_array($extraMeta->manager_rejection_history) ? $extraMeta->manager_rejection_history : [];
+                $deptHist = is_array($extraMeta->rejection_history) ? $extraMeta->rejection_history : [];
+                $candidates = [];
+                if ($task->manager_review_status === 'مرفوض' && !empty($mgrHist)) {
+                    $candidates[] = end($mgrHist);
+                }
+                if ($task->review_status === 'مرفوض' && !empty($deptHist)) {
+                    $candidates[] = end($deptHist);
+                }
+                if (empty($candidates)) {
+                    $allHist = array_merge($deptHist, $mgrHist);
+                    if (!empty($allHist)) {
+                        $candidates[] = end($allHist);
+                    }
+                }
+                if (!empty($candidates)) {
+                    usort($candidates, fn ($a, $b) => strcmp((string) ($b['date'] ?? ''), (string) ($a['date'] ?? '')));
+                    $latestRejection = $candidates[0];
+                }
+            }
+            $task->latest_rejection_reason = is_array($latestRejection) ? ($latestRejection['reason'] ?? null) : null;
+            $task->latest_rejection_by = is_array($latestRejection) ? ($latestRejection['reviewer_name'] ?? null) : null;
+            $task->latest_rejection_at = is_array($latestRejection) ? ($latestRejection['date'] ?? null) : null;
 
             // --- نظام الشارات الذكية (Badges) ---
             $badges = [];
             $isDelivered = !is_null($task->delivered_at);
-            $deadline = $task->deadline ? \Carbon\Carbon::parse($task->deadline) : null;
+            $effectiveDeadline = $task->deadline ?? $task->target_date;
+            $effectiveDeadlineDate = $effectiveDeadline ? \Carbon\Carbon::parse($effectiveDeadline)->toDateString() : null;
+            $deadline = $effectiveDeadline ? \Carbon\Carbon::parse($effectiveDeadline) : null;
+            $task->effective_deadline = $effectiveDeadline;
 
             // شارة الرفض (الأهم)
-            if ($task->manager_review_status === 'مرفوض' || $task->review_status === 'مرفوض') {
+            if ($isRejected) {
                 $badges[] = ['type' => 'danger', 'text' => 'مرفوض ❌', 'color' => '#dc3545'];
             }
             // شارة الاعتماد النهائي
@@ -1400,43 +1769,59 @@ class PlanPostController extends Controller
                     }
                 }
                 // إذا تم إنشاؤها في آخر 48 ساعة ولم تُسلم بعد
-                if ($task->created_at->diffInHours($now) <= 48) {
+                if ($task->created_at && $task->created_at->diffInHours($now) <= 48) {
                     $badges[] = ['type' => 'primary', 'text' => 'مهمة جديدة ✨', 'color' => '#0d6efd'];
                 }
             }
 
-            // معلومات الساعات اليومية والمرحلة (مع منع N+1 queries)
+            // معلومات الساعات اليومية والمرحلة (لا تحتسب ساعات اليوم إلا إذا كانت مجدولة أو ديدلاينها اليوم!)
             $postAllocs = $allocsByPost->get($task->id, collect());
             $allocToday = $postAllocs->first(function ($a) use ($todayStr) {
                 return $a->work_date && \Carbon\Carbon::parse($a->work_date)->toDateString() === $todayStr;
             });
 
-            $totalEst = $workloadService->getPostEstimatedHours($task);
+            $totalEst = $workloadService->resolvePostEstimatedHoursFast($task, $estimatesCache);
             $task->total_estimated_hours = $totalEst;
             $isTaskCompleted = $workloadService->isItemCompleted($task, 'plan_post');
 
             if ($allocToday) {
-                $task->allocated_hours_today = (float) $allocToday->allocated_hours;
+                $task->allocated_hours_today = $isTaskCompleted ? 0.0 : round((float) $allocToday->allocated_hours, 2);
+                $task->is_scheduled_today = !$isTaskCompleted && ($task->allocated_hours_today > 0);
                 $task->is_shifted_to_today = !$isTaskCompleted && !empty($allocToday->shifted_from_date);
                 $task->shifted_from_date = (!$isTaskCompleted && $allocToday->shifted_from_date)
                     ? \Carbon\Carbon::parse($allocToday->shifted_from_date)->toDateString()
                     : null;
-            } else {
+            } elseif (!$isTaskCompleted && $effectiveDeadlineDate === $todayStr) {
                 $otherAllocs = (float) $postAllocs
                     ->filter(fn ($a) => $a->work_date && \Carbon\Carbon::parse($a->work_date)->toDateString() !== $todayStr)
                     ->sum('allocated_hours');
-                $task->allocated_hours_today = $isTaskCompleted ? 0 : max(0, round($totalEst - $otherAllocs, 2));
+                $task->allocated_hours_today = max(0.0, round($totalEst - $otherAllocs, 2));
+                $task->is_scheduled_today = ($task->allocated_hours_today > 0);
+                $task->is_shifted_to_today = false;
+                $task->shifted_from_date = null;
+            } else {
+                $task->allocated_hours_today = 0.0;
+                $task->is_scheduled_today = false;
                 $task->is_shifted_to_today = false;
                 $task->shifted_from_date = null;
             }
 
-            $futureShifted = $isTaskCompleted
-                ? 0.0
-                : (float) $postAllocs
+            $futureAllocs = $isTaskCompleted
+                ? collect()
+                : $postAllocs
                     ->filter(fn ($a) => $a->work_date && \Carbon\Carbon::parse($a->work_date)->toDateString() > $todayStr)
-                    ->sum('allocated_hours');
+                    ->sortBy('work_date')
+                    ->values();
+            $futureShifted = (float) $futureAllocs->sum('allocated_hours');
             $task->shifted_hours_to_future = round($futureShifted, 2);
             $task->is_partially_shifted = ($futureShifted > 0);
+            $task->shifted_to_date = ($futureShifted > 0 && $futureAllocs->first())
+                ? \Carbon\Carbon::parse($futureAllocs->first()->work_date)->toDateString()
+                : null;
+            $task->shifted_targets = $futureAllocs->map(fn ($a) => [
+                'date' => \Carbon\Carbon::parse($a->work_date)->toDateString(),
+                'hours' => round((float) $a->allocated_hours, 2),
+            ])->all();
 
             $task->smart_badges = $badges;
             return $task;
@@ -1446,6 +1831,9 @@ class PlanPostController extends Controller
             'message' => 'تم جلب المهام بنجاح',
             'target_user_id' => $targetUserId,
             'is_manager' => $isManager,
+            'stats' => $stats,
+            'outside_range_attention_count' => $outsideRangeAttentionCount,
+            'available_post_types' => $availablePostTypes,
             'tasks' => $tasks
         ]);
     }

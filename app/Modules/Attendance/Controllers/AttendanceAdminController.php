@@ -85,11 +85,30 @@ class AttendanceAdminController extends Controller
         $recordsByUser = AttendanceRecord::query()
             ->whereIn('user_id', $userIds)
             ->whereDate('work_date', $workDate)
+            ->select([
+                'id',
+                'user_id',
+                'device_id',
+                'work_date',
+                'check_in_at',
+                'check_out_at',
+                'check_in_ip',
+                'late_minutes',
+                'active_minutes',
+                'break_minutes',
+                'idle_minutes',
+                'worked_minutes',
+                'verification_score',
+                'status',
+            ])
             ->with([
                 'device:id,device_label,platform,status',
-                'breaks' => fn ($q) => $q->orderBy('started_at'),
-                'presenceChecks' => fn ($q) => $q->orderByDesc('dispatched_at'),
-                'fraudFlags' => fn ($q) => $q->orderByDesc('created_at'),
+                'breaks' => fn ($q) => $q->whereNull('ended_at')
+                    ->orderBy('started_at')
+                    ->select(['id', 'attendance_record_id', 'started_at', 'ended_at', 'notes']),
+            ])
+            ->withCount([
+                'fraudFlags as unresolved_flags_count' => fn ($q) => $q->where('is_resolved', false),
             ])
             ->get()
             ->keyBy('user_id');
@@ -129,10 +148,8 @@ class AttendanceAdminController extends Controller
                 ? $emp->work_type->label()
                 : $workTypeVal;
 
-            $activeBreak = $record?->breaks?->firstWhere('ended_at', null);
-            $unresolvedFlagsCount = $record
-                ? $record->fraudFlags->where('is_resolved', false)->count()
-                : 0;
+            $activeBreak = $record?->breaks?->first();
+            $unresolvedFlagsCount = (int) ($record?->unresolved_flags_count ?? 0);
 
             if ($unresolvedFlagsCount > 0) {
                 $summary['flagged']++;
@@ -191,7 +208,30 @@ class AttendanceAdminController extends Controller
                 ] : null,
                 'active_break' => $activeBreak,
                 'unresolved_flags_count' => $unresolvedFlagsCount,
-                'record' => $record,
+                'record' => $record ? [
+                    'id' => $record->id,
+                    'user_id' => $record->user_id,
+                    'device_id' => $record->device_id,
+                    'work_date' => $record->work_date,
+                    'check_in_at' => $record->check_in_at,
+                    'check_out_at' => $record->check_out_at,
+                    'check_in_ip' => $record->check_in_ip,
+                    'late_minutes' => $record->late_minutes,
+                    'active_minutes' => $record->active_minutes,
+                    'break_minutes' => $record->break_minutes,
+                    'idle_minutes' => $record->idle_minutes,
+                    'worked_minutes' => $record->worked_minutes,
+                    'verification_score' => $record->verification_score,
+                    'status' => $record->status instanceof \BackedEnum ? $record->status->value : $record->status,
+                    'device' => $record->device ? [
+                        'id' => $record->device->id,
+                        'device_label' => $record->device->device_label,
+                        'platform' => $record->device->platform,
+                        'status' => $record->device->status instanceof \BackedEnum
+                            ? $record->device->status->value
+                            : $record->device->status,
+                    ] : null,
+                ] : null,
             ];
         })->values();
 

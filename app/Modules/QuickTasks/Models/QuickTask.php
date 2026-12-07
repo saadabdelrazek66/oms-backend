@@ -5,6 +5,7 @@ namespace App\Modules\QuickTasks\Models;
 use App\Traits\Archivable;
 use Illuminate\Database\Eloquent\Model;
 use App\Models\User;
+use App\Services\CatalogCache;
 
 class QuickTask extends Model
 {
@@ -28,6 +29,13 @@ class QuickTask extends Model
         'task_cost' => 'decimal:2',
         'settled_at' => 'datetime',
     ];
+
+    protected static function booted(): void
+    {
+        $invalidate = static fn () => CatalogCache::bump(CatalogCache::DOMAIN_MANAGER_DASHBOARD);
+        static::saved($invalidate);
+        static::deleted($invalidate);
+    }
 
     // علاقة صانع المهمة (المدير)
     public function creator()

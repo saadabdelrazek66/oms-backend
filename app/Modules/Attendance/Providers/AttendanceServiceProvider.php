@@ -23,6 +23,7 @@ class AttendanceServiceProvider extends ServiceProvider
         if ($this->app->runningInConsole()) {
             $this->commands([
                 \App\Modules\Attendance\Console\AttendanceSweepCommand::class,
+                \App\Modules\Attendance\Console\DispatchPresenceCheckCommand::class,
             ]);
         }
     }

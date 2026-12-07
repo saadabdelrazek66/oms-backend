@@ -24,6 +24,7 @@ use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Pagination\LengthAwarePaginator;
+use Illuminate\Support\Facades\DB;
 
 class FinancialTransactionController extends Controller
 {
@@ -132,89 +133,138 @@ class FinancialTransactionController extends Controller
             );
         }
 
-        // وضع التوزيع الشهري: دمج المعاملات العادية مع أقساط المصروفات الموزعة الواقعة ضمن الفترة
-        $regularQuery = (clone $query)->where(function (Builder $q) {
-            $q->where('type', '!=', TransactionType::EXPENSE->value)
-                ->orWhereNull('allocation_months')
-                ->orWhere('allocation_months', '<=', 1)
-                ->orWhere('status', TransactionStatus::VOIDED->value);
-        });
-        $regularRows = $regularQuery->get($selectColumns);
+        // وضع التوزيع الشهري: تجميع الإحصائيات والـ Pagination على مستوى قاعدة البيانات (تجنب سحب كل السجلات في الذاكرة)
+        $regBase = (clone $query)
+            ->setEagerLoads([])
+            ->where(function (Builder $q) {
+                $q->where('type', '!=', TransactionType::EXPENSE->value)
+                    ->orWhereNull('allocation_months')
+                    ->orWhere('allocation_months', '<=', 1)
+                    ->orWhere('status', TransactionStatus::VOIDED->value);
+            });
+        $regBase->getQuery()->orders = null;
 
-        $installmentRows = collect();
+        $regAgg = (clone $regBase)->selectRaw("
+            COALESCE(SUM(CASE WHEN type = 'income' AND status = 'completed' THEN amount ELSE 0 END), 0) as total_income,
+            COALESCE(SUM(CASE WHEN type = 'expense' AND status = 'completed' THEN amount ELSE 0 END), 0) as total_expense,
+            COUNT(CASE WHEN status = 'completed' THEN 1 END) as completed_count,
+            COUNT(*) as total_count
+        ")->first();
+
         $canIncludeInstallments = (!$request->filled('type') || $request->input('type') === TransactionType::EXPENSE->value)
             && (!$request->filled('status') || $request->input('status') !== TransactionStatus::VOIDED->value)
             && !$request->filled('revenue_nature')
             && !$request->filled('salary_month');
 
+        $allocBase = null;
+        $allocIncome = '0.00';
+        $allocExpense = '0.00';
+        $allocCompletedCount = 0;
+        $allocTotalCount = 0;
+
         if ($canIncludeInstallments) {
-            $allocQuery = FinancialExpenseAllocation::with([
-                'transaction' => fn ($tq) => $tq->select($selectColumns)->with($this->lightIndexRelations()),
-            ]);
+            $allocBase = FinancialExpenseAllocation::query();
 
             if ($request->filled('status')) {
-                $allocQuery->where('status', $request->input('status'));
+                $allocBase->where('status', $request->input('status'));
             } else {
-                $allocQuery->where('status', '!=', TransactionStatus::VOIDED->value);
+                $allocBase->where('status', '!=', TransactionStatus::VOIDED->value);
             }
 
             if ($request->filled('start_date')) {
-                $allocQuery->whereDate('installment_date', '>=', $request->input('start_date'));
+                $allocBase->whereDate('installment_date', '>=', $request->input('start_date'));
             }
             if ($request->filled('end_date')) {
-                $allocQuery->whereDate('installment_date', '<=', $request->input('end_date'));
+                $allocBase->whereDate('installment_date', '<=', $request->input('end_date'));
             }
             if ($request->filled('min_amount')) {
-                $allocQuery->where('allocated_amount', '>=', $request->input('min_amount'));
+                $allocBase->where('allocated_amount', '>=', $request->input('min_amount'));
             }
             if ($request->filled('max_amount')) {
-                $allocQuery->where('allocated_amount', '<=', $request->input('max_amount'));
+                $allocBase->where('allocated_amount', '<=', $request->input('max_amount'));
             }
 
-            $allocQuery->whereHas('transaction', function (Builder $tq) use ($request) {
+            $allocBase->whereHas('transaction', function (Builder $tq) use ($request) {
                 $tq->where('type', TransactionType::EXPENSE->value)
                     ->where('allocation_months', '>', 1)
                     ->where('status', '!=', TransactionStatus::VOIDED->value);
                 $this->applyNonDateFilters($tq, $request, ['type', 'status']);
             });
 
-            $amortizationService = app(ExpenseAmortizationService::class);
-            $installmentRows = $allocQuery->get()
-                ->filter(fn (FinancialExpenseAllocation $alloc) => $alloc->transaction !== null)
-                ->map(fn (FinancialExpenseAllocation $alloc) => $amortizationService->projectAllocationAsTransaction($alloc));
+            $allocAgg = (clone $allocBase)->selectRaw("
+                COALESCE(SUM(CASE WHEN status = 'completed' THEN allocated_amount ELSE 0 END), 0) as total_expense,
+                COUNT(CASE WHEN status = 'completed' THEN 1 END) as completed_count,
+                COUNT(*) as total_count
+            ")->first();
+
+            $allocExpense = bcadd((string) ($allocAgg->total_expense ?? '0'), '0', 2);
+            $allocCompletedCount = (int) ($allocAgg->completed_count ?? 0);
+            $allocTotalCount = (int) ($allocAgg->total_count ?? 0);
         }
 
-        $merged = $regularRows->concat($installmentRows)
-            ->sortByDesc(function (FinancialTransaction $item) {
-                $datePart = $item->transaction_date ? Carbon::parse($item->transaction_date)->format('Y-m-d') : '0000-00-00';
-                return $datePart . '-' . str_pad((string) $item->id, 10, '0', STR_PAD_LEFT);
-            })
-            ->values();
+        $totalIncome = bcadd((string) ($regAgg->total_income ?? '0'), $allocIncome, 2);
+        $totalExpense = bcadd((string) ($regAgg->total_expense ?? '0'), $allocExpense, 2);
+        $completedCount = (int) ($regAgg->completed_count ?? 0) + $allocCompletedCount;
+        $totalCount = (int) ($regAgg->total_count ?? 0) + $allocTotalCount;
 
-        $totalIncome = '0.00';
-        $totalExpense = '0.00';
-        $completedCount = 0;
+        $unionReg = (clone $regBase)
+            ->toBase()
+            ->selectRaw("'regular' as row_kind, financial_transactions.id as source_id, DATE(financial_transactions.transaction_date) as sort_date, financial_transactions.id as tx_id");
 
-        foreach ($merged as $item) {
-            $statusVal = $item->status instanceof TransactionStatus ? $item->status->value : (string) $item->status;
-            $typeVal = $item->type instanceof TransactionType ? $item->type->value : (string) $item->type;
-            if ($statusVal !== TransactionStatus::COMPLETED->value) {
-                continue;
-            }
-            $completedCount++;
-            $amt = number_format((float) $item->amount, 2, '.', '');
-            if ($typeVal === TransactionType::INCOME->value) {
-                $totalIncome = bcadd($totalIncome, $amt, 2);
-            } else {
-                $totalExpense = bcadd($totalExpense, $amt, 2);
-            }
+        if ($canIncludeInstallments && $allocBase !== null) {
+            $unionAlloc = (clone $allocBase)
+                ->toBase()
+                ->selectRaw("'alloc' as row_kind, financial_expense_allocations.id as source_id, DATE(financial_expense_allocations.installment_date) as sort_date, financial_expense_allocations.transaction_id as tx_id");
+            $combined = $unionReg->unionAll($unionAlloc);
+        } else {
+            $combined = $unionReg;
         }
 
         $currentPage = max(1, (int) $request->input('page', 1));
-        $pageItems = $merged->forPage($currentPage, $perPage)->values();
+        $pageKeys = DB::query()
+            ->fromSub($combined, 'ledger_rows')
+            ->orderByDesc('sort_date')
+            ->orderByDesc('tx_id')
+            ->forPage($currentPage, $perPage)
+            ->get();
+
+        $regIds = $pageKeys->where('row_kind', 'regular')->pluck('source_id')->map(fn ($v) => (int) $v)->all();
+        $allocIds = $pageKeys->where('row_kind', 'alloc')->pluck('source_id')->map(fn ($v) => (int) $v)->all();
+
+        $hydratedRegs = !empty($regIds)
+            ? FinancialTransaction::with($this->lightIndexRelations())
+                ->whereIn('id', $regIds)
+                ->get($selectColumns)
+                ->keyBy('id')
+            : collect();
+
+        $hydratedAllocs = !empty($allocIds)
+            ? FinancialExpenseAllocation::with([
+                    'transaction' => fn ($tq) => $tq->select($selectColumns)->with($this->lightIndexRelations()),
+                ])
+                ->whereIn('id', $allocIds)
+                ->get()
+                ->keyBy('id')
+            : collect();
+
+        $amortizationService = !empty($allocIds) ? app(ExpenseAmortizationService::class) : null;
+        $pageItems = collect();
+        foreach ($pageKeys as $rowMeta) {
+            if ($rowMeta->row_kind === 'regular') {
+                if ($tx = $hydratedRegs->get((int) $rowMeta->source_id)) {
+                    $pageItems->push($tx);
+                }
+            } elseif ($rowMeta->row_kind === 'alloc') {
+                $alloc = $hydratedAllocs->get((int) $rowMeta->source_id);
+                if ($alloc && $alloc->transaction !== null && $amortizationService) {
+                    $pageItems->push($amortizationService->projectAllocationAsTransaction($alloc));
+                }
+            }
+        }
+
         $paginator = new LengthAwarePaginator(
-            $pageItems,
-            $merged->count(),
+            $pageItems->values(),
+            $totalCount,
             $perPage,
             $currentPage,
             ['path' => $request->url(), 'query' => $request->query()]
@@ -230,7 +280,7 @@ class FinancialTransactionController extends Controller
             'liquidity' => $liquidity,
             'selected_account_name' => $selectedAccountName,
             'completed_count' => $completedCount,
-            'total_count' => $merged->count(),
+            'total_count' => $totalCount,
         ];
 
         return $this->successResponse(

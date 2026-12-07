@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Services\CatalogCache;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Spatie\Activitylog\LogOptions;
@@ -32,6 +33,13 @@ class PlanItemEstimate extends Model
             ->dontSubmitEmptyLogs()
             ->useLogName('PlanItemEstimate')
             ->setDescriptionForEvent(fn(string $eventName) => "تم {$eventName} عنصر وساعات تقديرية في الإعدادات");
+    }
+
+    protected static function booted(): void
+    {
+        $invalidate = static fn () => CatalogCache::bump(CatalogCache::DOMAIN_PLAN_CATEGORIES_OPTIONS);
+        static::saved($invalidate);
+        static::deleted($invalidate);
     }
 
     public function category()

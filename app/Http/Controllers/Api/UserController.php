@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\User;
+use App\Services\CatalogCache;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\Rule;
@@ -20,29 +21,41 @@ class UserController extends Controller
         $columns = ['id', 'name', 'role', 'job_title', 'phone'];
         $currentUser = $request->user();
 
-        if (
-            $request->boolean('with_salary') &&
+        $withSalary = $request->boolean('with_salary') &&
             $currentUser &&
-            ($currentUser->isManager() || $currentUser->hasAnyPermission(['finance.salaries', 'finance.create', 'users.view']))
-        ) {
+            ($currentUser->isManager() || $currentUser->hasAnyPermission(['finance.salaries', 'finance.create', 'users.view']));
+
+        $withCommission = $request->boolean('with_commission') &&
+            $currentUser &&
+            ($currentUser->isManager() || $currentUser->hasAnyPermission(['clients.create', 'clients.edit', 'clients.view', 'users.view']));
+
+        $withDepartments = $request->boolean('with_departments');
+
+        if ($withSalary) {
             $columns = array_merge($columns, ['email', 'salary']);
         }
 
-        if (
-            $request->boolean('with_commission') &&
-            $currentUser &&
-            ($currentUser->isManager() || $currentUser->hasAnyPermission(['clients.create', 'clients.edit', 'clients.view', 'users.view']))
-        ) {
+        if ($withCommission) {
             $columns = array_merge($columns, ['work_type', 'commission_type', 'commission_rate']);
         }
 
-        $query = User::query()->select(array_values(array_unique($columns)));
+        $columns = array_values(array_unique($columns));
+        $variant = 's' . ($withSalary ? 1 : 0) . '_c' . ($withCommission ? 1 : 0) . '_d' . ($withDepartments ? 1 : 0);
 
-        if ($request->boolean('with_departments')) {
-            $query->with('departments:id,name');
-        }
+        $users = CatalogCache::rememberVersioned(
+            CatalogCache::DOMAIN_USERS_OPTIONS,
+            $variant,
+            600,
+            function () use ($columns, $withDepartments) {
+                $query = User::query()->select($columns);
 
-        $users = $query->orderBy('name')->get();
+                if ($withDepartments) {
+                    $query->with('departments:id,name');
+                }
+
+                return $query->orderBy('name')->get()->toArray();
+            }
+        );
 
         return response()->json([
             'status' => 'success',
@@ -144,6 +157,7 @@ class UserController extends Controller
 
         // تنفيذ عملية الربط في قاعدة البيانات
         $user->departments()->sync($syncData);
+        CatalogCache::bump(CatalogCache::DOMAIN_USERS_OPTIONS);
     }
 
     /**

@@ -304,13 +304,17 @@ class WorkloadCascadingService
             }
         }
 
-        // 6. ربط بيانات الساعات اليومية والمرحلة لكل عنصر وحساب إجمالي الساعات
+        // 6. تجميع كافة التخصيصات للعناصر المرشحة في استعلام واحد (منع N+1)
+        $allocsByItem = $this->batchLoadItemAllocations($userId, $planPosts, $tasks, $quickTasks);
+
+        // 7. ربط بيانات الساعات اليومية والمرحلة لكل عنصر وحساب إجمالي الساعات
         $totalHours = 0.0;
 
-        $attachWorkloadMetadata = function ($item, string $type) use ($userId, $targetDate, $dayAllocations, &$totalHours) {
+        $attachWorkloadMetadata = function ($item, string $type) use ($targetDate, $dayAllocations, $allocsByItem, &$totalHours) {
             $totalEst = $this->getItemEstimatedHours($item, $type);
             $allocKey = "{$type}_{$item->id}";
             $alloc = $dayAllocations->get($allocKey);
+            $itemAllocs = $allocsByItem->get($allocKey, collect());
 
             if ($alloc) {
                 $todayHours = (float) $alloc->allocated_hours;
@@ -318,11 +322,8 @@ class WorkloadCascadingService
                 $shiftedFrom = $alloc->shifted_from_date ? Carbon::parse($alloc->shifted_from_date)->toDateString() : null;
                 $shiftReason = $alloc->shift_reason;
             } else {
-                // فحص ما إذا كان هناك ساعات مرحلة إلى أيام أخرى من هذه المهمة لنفس الموظف
-                $otherAllocSum = (float) TaskWorkloadAllocation::where('user_id', $userId)
-                    ->where('allocatable_type', $type)
-                    ->where('allocatable_id', $item->id)
-                    ->whereDate('work_date', '!=', $targetDate)
+                $otherAllocSum = (float) $itemAllocs
+                    ->filter(fn ($a) => Carbon::parse($a->work_date)->toDateString() !== $targetDate)
                     ->sum('allocated_hours');
 
                 $todayHours = max(0.0, round($totalEst - $otherAllocSum, 2));
@@ -331,11 +332,8 @@ class WorkloadCascadingService
                 $shiftReason = $item->displaced_reason;
             }
 
-            // فحص إجمالي الساعات المرحلة إلى المستقبل من هذه المهمة لنفس الموظف
-            $shiftedToFuture = (float) TaskWorkloadAllocation::where('user_id', $userId)
-                ->where('allocatable_type', $type)
-                ->where('allocatable_id', $item->id)
-                ->whereDate('work_date', '>', $targetDate)
+            $shiftedToFuture = (float) $itemAllocs
+                ->filter(fn ($a) => Carbon::parse($a->work_date)->toDateString() > $targetDate)
                 ->sum('allocated_hours');
 
             $item->allocated_hours_today = round($todayHours, 2);
@@ -375,6 +373,180 @@ class WorkloadCascadingService
             'tasks' => $processedTasks,
             'quick_tasks' => $processedQuickTasks,
         ];
+    }
+
+    /**
+     * جلب جداول عدة أيام لموظف محدد في حزمة استعلامات مجمّعة (منع استعلامات متكررة لكل يوم)
+     *
+     * @param  array<int, string>  $dates
+     * @return array<int, array<string, mixed>>
+     */
+    public function getEmployeeMultiDaySchedules(int $userId, array $dates, ?User $user = null): array
+    {
+        $normalizedDates = array_values(array_unique(array_map(
+            fn ($d) => Carbon::parse($d)->toDateString(),
+            $dates
+        )));
+        if (empty($normalizedDates)) {
+            return [];
+        }
+
+        $minDate = min($normalizedDates);
+        $maxDate = max($normalizedDates);
+        $user = $user ?: User::with('departments:id,name,weekend_days')->find($userId);
+        $userCapacity = $this->getUserDailyCapacity($user);
+        $overloadThresholdPct = (float) app(\App\Services\SettingService::class)->get('overload_threshold_percentage', 100);
+        $estimates = PlanItemEstimate::all(['name', 'estimated_hours']);
+
+        $windowAllocs = TaskWorkloadAllocation::where('user_id', $userId)
+            ->whereDate('work_date', '>=', $minDate)
+            ->whereDate('work_date', '<=', $maxDate)
+            ->get();
+
+        $planPosts = PlanPost::operationalActive()
+            ->with(['plan.client'])
+            ->where('designer_id', $userId)
+            ->whereNull('final_delivered_at')
+            ->where(function ($q) {
+                $q->whereNull('delivered_at')
+                  ->orWhere('manager_review_status', 'مرفوض');
+            })
+            ->where(function ($q) {
+                $q->whereNull('actual_publish_status')
+                  ->orWhere('actual_publish_status', '!=', 'تم النشر');
+            })
+            ->where(function ($q) use ($minDate, $maxDate) {
+                $q->where(fn ($s) => $s->whereNotNull('deadline')->whereDate('deadline', '>=', $minDate)->whereDate('deadline', '<=', $maxDate))
+                  ->orWhere(fn ($s) => $s->whereNull('deadline')->whereNotNull('target_date')->whereDate('target_date', '>=', $minDate)->whereDate('target_date', '<=', $maxDate));
+            })
+            ->get();
+
+        $tasks = Task::whereProjectActive()
+            ->with('project')
+            ->where('assigned_to', $userId)
+            ->where('status', '!=', 'completed')
+            ->whereDate('due_date', '>=', $minDate)
+            ->whereDate('due_date', '<=', $maxDate)
+            ->get();
+
+        $quickTasks = QuickTask::active()
+            ->with(['creator', 'assignee'])
+            ->where('assigned_to', $userId)
+            ->where('status', '!=', 'completed')
+            ->whereDate('deadline', '>=', $minDate)
+            ->whereDate('deadline', '<=', $maxDate)
+            ->get();
+
+        $missingPostIds = $windowAllocs->where('allocatable_type', 'plan_post')->pluck('allocatable_id')->diff($planPosts->pluck('id'))->values()->all();
+        $missingTaskIds = $windowAllocs->where('allocatable_type', 'task')->pluck('allocatable_id')->diff($tasks->pluck('id'))->values()->all();
+        $missingQtIds = $windowAllocs->where('allocatable_type', 'quick_task')->pluck('allocatable_id')->diff($quickTasks->pluck('id'))->values()->all();
+
+        if (!empty($missingPostIds)) {
+            $extraPosts = PlanPost::operationalActive()->with(['plan.client'])->whereIn('id', $missingPostIds)->whereNull('final_delivered_at')->get();
+            $planPosts = $planPosts->concat($extraPosts);
+        }
+        if (!empty($missingTaskIds)) {
+            $extraTasks = Task::whereProjectActive()->with('project')->whereIn('id', $missingTaskIds)->where('status', '!=', 'completed')->get();
+            $tasks = $tasks->concat($extraTasks);
+        }
+        if (!empty($missingQtIds)) {
+            $extraQts = QuickTask::active()->with(['creator', 'assignee'])->whereIn('id', $missingQtIds)->where('status', '!=', 'completed')->get();
+            $quickTasks = $quickTasks->concat($extraQts);
+        }
+
+        $allocsByItem = $this->batchLoadItemAllocations($userId, $planPosts, $tasks, $quickTasks);
+        $windowAllocsByDate = $windowAllocs->groupBy(fn ($a) => Carbon::parse($a->work_date)->toDateString());
+
+        $postsById = $planPosts->keyBy('id');
+        $tasksById = $tasks->keyBy('id');
+        $qtsById = $quickTasks->keyBy('id');
+
+        $postsByDate = $planPosts->groupBy(fn ($p) => $p->deadline ? Carbon::parse($p->deadline)->toDateString() : ($p->target_date ? Carbon::parse($p->target_date)->toDateString() : ''));
+        $tasksByDate = $tasks->groupBy(fn ($t) => $t->due_date ? Carbon::parse($t->due_date)->toDateString() : '');
+        $qtsByDate = $quickTasks->groupBy(fn ($q) => $q->deadline ? Carbon::parse($q->deadline)->toDateString() : '');
+
+        $schedules = [];
+        foreach ($normalizedDates as $targetDate) {
+            $dayAllocs = ($windowAllocsByDate->get($targetDate) ?? collect())
+                ->keyBy(fn ($a) => "{$a->allocatable_type}_{$a->allocatable_id}");
+
+            $dayPosts = ($postsByDate->get($targetDate) ?? collect())->values();
+            $dayTasks = ($tasksByDate->get($targetDate) ?? collect())->values();
+            $dayQts = ($qtsByDate->get($targetDate) ?? collect())->values();
+
+            foreach ($dayAllocs as $alloc) {
+                $id = (int) $alloc->allocatable_id;
+                if ($alloc->allocatable_type === 'plan_post' && !$dayPosts->contains('id', $id) && $postsById->has($id)) {
+                    $dayPosts->push($postsById->get($id));
+                } elseif ($alloc->allocatable_type === 'task' && !$dayTasks->contains('id', $id) && $tasksById->has($id)) {
+                    $dayTasks->push($tasksById->get($id));
+                } elseif ($alloc->allocatable_type === 'quick_task' && !$dayQts->contains('id', $id) && $qtsById->has($id)) {
+                    $dayQts->push($qtsById->get($id));
+                }
+            }
+
+            $totalHours = 0.0;
+            $attachForDay = function ($item, string $type) use ($targetDate, $dayAllocs, $allocsByItem, $estimates, &$totalHours) {
+                $cloned = clone $item;
+                $totalEst = $type === 'plan_post'
+                    ? $this->resolvePostEstimatedHoursFast($cloned, $estimates)
+                    : $this->getItemEstimatedHours($cloned, $type);
+                $allocKey = "{$type}_{$cloned->id}";
+                $alloc = $dayAllocs->get($allocKey);
+                $itemAllocs = $allocsByItem->get($allocKey, collect());
+
+                if ($alloc) {
+                    $todayHours = (float) $alloc->allocated_hours;
+                    $shiftedFrom = $alloc->shifted_from_date ? Carbon::parse($alloc->shifted_from_date)->toDateString() : null;
+                    $shiftReason = $alloc->shift_reason;
+                } else {
+                    $otherAllocSum = (float) $itemAllocs
+                        ->filter(fn ($a) => Carbon::parse($a->work_date)->toDateString() !== $targetDate)
+                        ->sum('allocated_hours');
+                    $todayHours = max(0.0, round($totalEst - $otherAllocSum, 2));
+                    $shiftedFrom = null;
+                    $shiftReason = $cloned->displaced_reason;
+                }
+
+                $shiftedToFuture = (float) $itemAllocs
+                    ->filter(fn ($a) => Carbon::parse($a->work_date)->toDateString() > $targetDate)
+                    ->sum('allocated_hours');
+
+                $cloned->allocated_hours_today = round($todayHours, 2);
+                $cloned->total_estimated_hours = round($totalEst, 2);
+                $cloned->shifted_hours_to_future = round($shiftedToFuture, 2);
+                $cloned->is_partially_shifted = ($shiftedToFuture > 0);
+                $cloned->is_shifted_to_today = ($shiftedFrom !== null);
+                $cloned->shifted_from_date = $shiftedFrom;
+                $cloned->shift_reason = $shiftReason;
+                $cloned->task_type = $type;
+                $cloned->is_completed = $this->isItemCompleted($cloned, $type);
+
+                $totalHours += $todayHours;
+                return $cloned;
+            };
+
+            $processedPosts = $dayPosts->map(fn ($p) => $attachForDay($p, 'plan_post'))->filter(fn ($p) => $p->allocated_hours_today > 0)->values();
+            $processedTasks = $dayTasks->map(fn ($t) => $attachForDay($t, 'task'))->filter(fn ($t) => $t->allocated_hours_today > 0)->values();
+            $processedQts = $dayQts->map(fn ($q) => $attachForDay($q, 'quick_task'))->filter(fn ($q) => $q->allocated_hours_today > 0)->values();
+
+            $roundedTotal = round($totalHours, 2);
+            $schedules[] = [
+                'date' => $targetDate,
+                'user_id' => $userId,
+                'is_working_day' => $user ? $user->isWorkingDay($targetDate) : true,
+                'max_daily_capacity' => $userCapacity,
+                'total_hours' => $roundedTotal,
+                'remaining_hours' => max(0.0, round($userCapacity - $roundedTotal, 2)),
+                'is_overloaded' => ($roundedTotal > ($userCapacity * ($overloadThresholdPct / 100.0))),
+                'overload_hours' => max(0.0, round($roundedTotal - $userCapacity, 2)),
+                'plan_posts' => $processedPosts,
+                'tasks' => $processedTasks,
+                'quick_tasks' => $processedQts,
+            ];
+        }
+
+        return $schedules;
     }
 
     /**
@@ -622,6 +794,90 @@ class WorkloadCascadingService
                 'task_id' => $taskId,
                 'restored_hours' => $hoursToRestore,
                 'restored_to_date' => $originDate,
+                'item_title' => $item ? $this->getItemTitle($item, $taskType) : '',
+            ];
+        });
+    }
+
+    /**
+     * استرجاع كافة الساعات المشفتة من تاريخ مصدر محدد إلى مواعيدها الأصلية دفعة واحدة
+     */
+    public function restoreAllShiftedHoursFromDate(int $userId, string $taskType, int $taskId, string $fromDate): array
+    {
+        return DB::transaction(function () use ($userId, $taskType, $taskId, $fromDate) {
+            User::where('id', $userId)->lockForUpdate()->first();
+
+            $fromDateStr = Carbon::parse($fromDate)->toDateString();
+
+            $shiftedAllocs = TaskWorkloadAllocation::where('user_id', $userId)
+                ->where('allocatable_type', $taskType)
+                ->where('allocatable_id', $taskId)
+                ->where('is_shifted', true)
+                ->where(function ($q) use ($fromDateStr) {
+                    $q->whereDate('shifted_from_date', $fromDateStr)
+                      ->orWhereDate('work_date', '>', $fromDateStr);
+                })
+                ->orderBy('work_date')
+                ->get();
+
+            if ($shiftedAllocs->isEmpty()) {
+                throw new \InvalidArgumentException('لا توجد ساعات مشفتة من هذا التاريخ لإرجاعها.');
+            }
+
+            $totalRestored = 0.0;
+            $restoredDates = [];
+
+            foreach ($shiftedAllocs as $alloc) {
+                $hours = round((float) $alloc->allocated_hours, 2);
+                $originDate = $alloc->shifted_from_date
+                    ? Carbon::parse($alloc->shifted_from_date)->toDateString()
+                    : $fromDateStr;
+
+                $sourceAlloc = TaskWorkloadAllocation::where('user_id', $userId)
+                    ->where('allocatable_type', $taskType)
+                    ->where('allocatable_id', $taskId)
+                    ->whereDate('work_date', $originDate)
+                    ->first();
+
+                if ($sourceAlloc) {
+                    $sourceAlloc->allocated_hours = round($sourceAlloc->allocated_hours + $hours, 2);
+                    $sourceAlloc->save();
+                } else {
+                    TaskWorkloadAllocation::create([
+                        'user_id' => $userId,
+                        'allocatable_type' => $taskType,
+                        'allocatable_id' => $taskId,
+                        'work_date' => $originDate,
+                        'allocated_hours' => $hours,
+                        'is_shifted' => false,
+                        'shift_source' => 'manual',
+                    ]);
+                }
+
+                $restoredDates[] = Carbon::parse($alloc->work_date)->toDateString();
+                $totalRestored = round($totalRestored + $hours, 2);
+                $alloc->delete();
+            }
+
+            $hasAnyOtherShift = TaskWorkloadAllocation::where('user_id', $userId)
+                ->where('allocatable_type', $taskType)
+                ->where('allocatable_id', $taskId)
+                ->where('is_shifted', true)
+                ->exists();
+
+            $item = $this->findTaskItem($taskType, $taskId);
+            if (!$hasAnyOtherShift && $item) {
+                $item->is_displaced = false;
+                $item->displaced_reason = null;
+                $item->save();
+            }
+
+            return [
+                'task_type' => $taskType,
+                'task_id' => $taskId,
+                'restored_hours' => $totalRestored,
+                'restored_to_date' => $fromDateStr,
+                'restored_dates' => array_values(array_unique($restoredDates)),
                 'item_title' => $item ? $this->getItemTitle($item, $taskType) : '',
             ];
         });
@@ -996,11 +1252,32 @@ class WorkloadCascadingService
             $activeLeavesByUser = collect();
         }
 
-        // قائمة الموظفين للمدير للتنقل والفلترة السريعة
+        $overloadThresholdPct = (float) app(\App\Services\SettingService::class)->get('overload_threshold_percentage', 100);
+
+        // قائمة الموظفين للمدير للتنقل والفلترة السريعة مع مؤشرات الحِمل اليومي
         $employeesList = [];
         if ($isManager) {
-            $employees = User::where('role', 'employee')->select('id', 'name', 'job_title', 'role')->get();
+            $employees = User::with('departments:id,name,weekend_days')
+                ->where('role', 'employee')
+                ->orderBy('name')
+                ->get(['id', 'name', 'job_title', 'role', 'daily_work_hours', 'working_days', 'work_start_day', 'work_end_day']);
+
+            if ($user && !$employees->contains('id', $user->id)) {
+                $employees->prepend($user);
+            }
+
+            $empDayLoads = $this->computeUsersDayLoads($employees, $targetDate, $overloadThresholdPct);
+
             foreach ($employees as $emp) {
+                $load = $empDayLoads[$emp->id] ?? [
+                    'total_hours_today' => 0.0,
+                    'max_daily_capacity' => $this->getUserDailyCapacity($emp),
+                    'free_capacity_hours' => $this->getUserDailyCapacity($emp),
+                    'capacity_percentage' => 0,
+                    'is_overloaded' => false,
+                    'is_working_day' => $emp->isWorkingDay($targetDate),
+                ];
+
                 $employeesList[] = [
                     'id' => $emp->id,
                     'name' => $emp->name,
@@ -1008,6 +1285,12 @@ class WorkloadCascadingService
                     'role' => is_object($emp->role) ? $emp->role->value : $emp->role,
                     'is_selected' => ($emp->id === $userId),
                     'is_on_leave' => $activeLeavesByUser->has($emp->id),
+                    'is_working_day' => $load['is_working_day'],
+                    'total_hours_today' => $load['total_hours_today'],
+                    'max_daily_capacity' => $load['max_daily_capacity'],
+                    'free_capacity_hours' => $load['free_capacity_hours'],
+                    'capacity_percentage' => $load['capacity_percentage'],
+                    'is_overloaded' => $load['is_overloaded'],
                 ];
             }
         }
@@ -1060,59 +1343,66 @@ class WorkloadCascadingService
             }
         }
 
+        // تجميع كافة التخصيصات للعناصر المرشحة في استعلام واحد (منع N+1)
+        $allocsByItem = $this->batchLoadItemAllocations($userId, $planPosts, $tasks, $quickTasks);
+
         $rawItems = collect();
         $shiftsAlerts = [];
+        $countedShiftedKeys = [];
         $totalHours = 0.0;
         $completedHours = 0.0;
         $shiftedInHours = 0.0;
         $shiftedOutHours = 0.0;
-        $shiftedTasksCount = 0;
+        $sourceOrder = 0;
 
         $collector = function ($item, string $type) use (
-            $userId, $targetDate, $dayAllocations, &$rawItems, &$shiftsAlerts,
-            &$totalHours, &$completedHours, &$shiftedInHours, &$shiftedOutHours, &$shiftedTasksCount
+            $targetDate, $dayAllocations, $allocsByItem, &$rawItems, &$shiftsAlerts, &$countedShiftedKeys,
+            &$totalHours, &$completedHours, &$shiftedInHours, &$shiftedOutHours, &$sourceOrder
         ) {
             $totalEst = $this->getItemEstimatedHours($item, $type);
             $allocKey = "{$type}_{$item->id}";
             $alloc = $dayAllocations->get($allocKey);
+            $itemAllocs = $allocsByItem->get($allocKey, collect());
 
             if ($alloc) {
-                $todayHours = (float) $alloc->allocated_hours;
-                $isShifted = (bool) $alloc->is_shifted;
+                $todayHours = round((float) $alloc->allocated_hours, 2);
                 $shiftedFrom = $alloc->shifted_from_date ? Carbon::parse($alloc->shifted_from_date)->toDateString() : null;
                 $shiftReason = $alloc->shift_reason;
             } else {
-                $otherAllocSum = (float) TaskWorkloadAllocation::where('user_id', $userId)
-                    ->where('allocatable_type', $type)
-                    ->where('allocatable_id', $item->id)
-                    ->whereDate('work_date', '!=', $targetDate)
+                $otherAllocSum = (float) $itemAllocs
+                    ->filter(fn ($a) => Carbon::parse($a->work_date)->toDateString() !== $targetDate)
                     ->sum('allocated_hours');
                 $todayHours = max(0.0, round($totalEst - $otherAllocSum, 2));
-                $isShifted = (bool) $item->is_displaced;
                 $shiftedFrom = null;
                 $shiftReason = $item->displaced_reason;
             }
 
-            $shiftedToFuture = (float) TaskWorkloadAllocation::where('user_id', $userId)
-                ->where('allocatable_type', $type)
-                ->where('allocatable_id', $item->id)
-                ->whereDate('work_date', '>', $targetDate)
-                ->sum('allocated_hours');
+            $futureAllocs = $itemAllocs
+                ->filter(fn ($a) => Carbon::parse($a->work_date)->toDateString() > $targetDate)
+                ->sortBy('work_date')
+                ->values();
 
-            // إذا لم يكن لها ساعات اليوم ولم يكن هناك تشفيت للغد، نتخطاها
+            $shiftedToFuture = round((float) $futureAllocs->sum('allocated_hours'), 2);
+            $primaryFutureAlloc = $futureAllocs->first();
+            $primaryFutureDate = $primaryFutureAlloc ? Carbon::parse($primaryFutureAlloc->work_date)->toDateString() : null;
+            $shiftedTargets = $futureAllocs->map(fn ($a) => [
+                'date' => Carbon::parse($a->work_date)->toDateString(),
+                'hours' => round((float) $a->allocated_hours, 2),
+            ])->values()->all();
+
+            // إذا لم يكن لها ساعات اليوم ولم يكن هناك تشفيت للمستقبل، نتخطاها
             if ($todayHours <= 0 && $shiftedToFuture <= 0) {
                 return;
             }
 
             $isPartiallyShifted = ($shiftedToFuture > 0);
             $isShiftedToToday = ($shiftedFrom !== null);
-
             $itemTitle = $this->getItemTitle($item, $type);
 
             // تتبع وتسجيل تنبيهات التشفيت لليوم
-            if ($isShiftedToToday) {
+            if ($isShiftedToToday && $todayHours > 0) {
                 $shiftedInHours += $todayHours;
-                $shiftedTasksCount++;
+                $countedShiftedKeys[$allocKey] = true;
                 $shiftsAlerts[] = [
                     'id' => "shift_in_{$type}_{$item->id}",
                     'type' => 'shifted_in',
@@ -1121,13 +1411,16 @@ class WorkloadCascadingService
                     'title' => $itemTitle,
                     'hours' => $todayHours,
                     'from_date' => $shiftedFrom,
+                    'to_date' => $targetDate,
+                    'target_date' => $targetDate,
                     'reason' => $shiftReason ?: 'تم ترحيل ساعات المهمة إلى جدول أعمال اليوم',
                 ];
             }
 
             if ($isPartiallyShifted) {
                 $shiftedOutHours += $shiftedToFuture;
-                $shiftedTasksCount++;
+                $countedShiftedKeys[$allocKey] = true;
+                $outReason = $primaryFutureAlloc?->shift_reason ?: $shiftReason ?: 'تم تشفيت ساعات من المهمة ليوم عمل آخر';
                 $shiftsAlerts[] = [
                     'id' => "shift_out_{$type}_{$item->id}",
                     'type' => 'shifted_out',
@@ -1135,16 +1428,22 @@ class WorkloadCascadingService
                     'task_id' => $item->id,
                     'title' => $itemTitle,
                     'hours' => $shiftedToFuture,
-                    'reason' => $shiftReason ?: 'تم تشفيت جزء من ساعات المهمة إلى الغد',
+                    'from_date' => $targetDate,
+                    'to_date' => $primaryFutureDate,
+                    'target_date' => $primaryFutureDate,
+                    'shifted_targets' => $shiftedTargets,
+                    'is_full_shift' => ($todayHours <= 0),
+                    'reason' => $outReason,
                 ];
             }
 
-            // تحديد الحالة ونسبة الإنجاز
-            $status = $item->status ?? 'pending';
-            $isCompleted = $this->isItemCompleted($item, $type);
-            if ($type === 'plan_post' && ($item->manager_review_status === 'مرفوض' || $item->review_status === 'مرفوض')) {
-                $status = 'rejected';
+            // العناصر التي تم تشفيت جميع ساعاتها للمستقبل تبقى في التنبيهات فقط ولا تشغل وقتاً وهمياً في التايم لاين اليومي
+            if ($todayHours <= 0) {
+                return;
             }
+
+            $isCompleted = $this->isItemCompleted($item, $type);
+            $status = $this->normalizeBoardItemStatus($item, $type, $isCompleted);
 
             if ($isCompleted) {
                 $completedHours += $todayHours;
@@ -1155,9 +1454,8 @@ class WorkloadCascadingService
             $clientName = '';
             if ($type === 'plan_post') {
                 $clientName = $item->plan?->client?->name ?? '';
-                $subtitle = $item->plan?->title ?? ($clientName ? "خطة: {$clientName}" : '');
+                $subtitle = $item->plan?->name ?? $item->plan?->title ?? ($clientName ? "خطة: {$clientName}" : '');
             } elseif ($type === 'task') {
-                $clientName = '';
                 $subtitle = $item->project?->name ? "مشروع: {$item->project->name}" : '';
             } elseif ($type === 'quick_task') {
                 $subtitle = $item->creator ? "بواسطة: {$item->creator->name}" : 'توجيه سريع';
@@ -1165,7 +1463,8 @@ class WorkloadCascadingService
 
             $rawItems->push([
                 'id' => $item->id,
-                'unique_key' => "{$type}_{$item->id}",
+                'unique_key' => $allocKey,
+                'source_order' => $sourceOrder++,
                 'task_type' => $type,
                 'type_label' => $type === 'plan_post' ? 'منشور خطة' : ($type === 'task' ? 'مهمة مشروع' : 'مهمة سريعة'),
                 'title' => $item->title ?? $itemTitle,
@@ -1179,6 +1478,9 @@ class WorkloadCascadingService
                 'is_partially_shifted' => $isPartiallyShifted,
                 'is_shifted_to_today' => $isShiftedToToday,
                 'shifted_from_date' => $shiftedFrom,
+                'shifted_to_date' => $primaryFutureDate,
+                'shifted_targets' => $shiftedTargets,
+                'restore_target_date' => $isShiftedToToday ? $targetDate : $primaryFutureDate,
                 'shift_reason' => $shiftReason,
                 'is_urgent' => (bool) ($item->is_urgent ?? false),
                 'voice_record_url' => $item->voice_record_url ?? null,
@@ -1186,6 +1488,8 @@ class WorkloadCascadingService
                 'description' => $item->description ?? $item->content_text ?? null,
                 'post_type' => $item->post_type ?? null,
                 'deadline' => $item->deadline ?? $item->due_date ?? null,
+                'publish_date' => ($type === 'plan_post' && $item->target_date) ? Carbon::parse($item->target_date)->toDateString() : null,
+                'project_end_date' => ($type === 'task' && $item->project?->end_date) ? Carbon::parse($item->project->end_date)->toDateString() : null,
                 'content_plan_id' => $type === 'plan_post' ? ($item->content_plan_id ?? $item->plan_id ?? $item->plan?->id) : null,
                 'project_id' => $type === 'task' ? ($item->project_id ?? $item->project?->id) : null,
             ]);
@@ -1195,22 +1499,27 @@ class WorkloadCascadingService
         foreach ($tasks as $t) $collector($t, 'task');
         foreach ($quickTasks as $q) $collector($q, 'quick_task');
 
-        // ترتيب المهام لتشكيل شريط زمني منطقي:
-        // العاجلة والجارية أولاً، ثم قيد الانتظار، ثم المكتملة
+        $shiftedTasksCount = count($countedShiftedKeys);
+
+        // ترتيب الشريط الزمني: المنجز أولاً من بداية الدوام ليظل الوقت الجاري دقيقاً، ثم العاجل فالمرفوض فالجاري فالمنتظر
         $sortedItems = $rawItems->sort(function ($a, $b) {
             if ($a['is_completed'] !== $b['is_completed']) {
-                return $a['is_completed'] ? 1 : -1;
+                return $a['is_completed'] ? -1 : 1;
             }
             if ($a['is_urgent'] !== $b['is_urgent']) {
                 return $a['is_urgent'] ? -1 : 1;
             }
-            if ($a['status'] === 'in_progress' && $b['status'] !== 'in_progress') {
-                return -1;
+            $aRejected = ($a['status'] === 'rejected');
+            $bRejected = ($b['status'] === 'rejected');
+            if ($aRejected !== $bRejected) {
+                return $aRejected ? -1 : 1;
             }
-            if ($b['status'] === 'in_progress' && $a['status'] !== 'in_progress') {
-                return 1;
+            $aInProg = ($a['status'] === 'in_progress');
+            $bInProg = ($b['status'] === 'in_progress');
+            if ($aInProg !== $bInProg) {
+                return $aInProg ? -1 : 1;
             }
-            return 0;
+            return $a['source_order'] <=> $b['source_order'];
         })->values();
 
         // حساب التقسيم الزمني التقديري لساعات اليوم (Roadmap Timeline) بناءً على وقت بدء دوام الموظف
@@ -1218,15 +1527,16 @@ class WorkloadCascadingService
         $startWork = Carbon::parse($targetDate . ' ' . $startTimeStr . ':00');
         $runningClock = $startWork->copy();
         $now = Carbon::now();
+        $isToday = ($targetDate === $now->toDateString());
 
         $timelineItems = [];
         foreach ($sortedItems as $index => $itemData) {
-            $durationMins = max(30, (int) round($itemData['allocated_hours_today'] * 60));
+            $durationMins = max(15, (int) round($itemData['allocated_hours_today'] * 60));
             $slotStart = $runningClock->copy();
             $slotEnd = $runningClock->copy()->addMinutes($durationMins);
             $runningClock->addMinutes($durationMins);
 
-            $isCurrent = ($now->between($slotStart, $slotEnd) && !$itemData['is_completed']);
+            $isCurrent = ($isToday && !$itemData['is_completed'] && $now->greaterThanOrEqualTo($slotStart) && $now->lessThan($slotEnd));
 
             $formatArabicTime = function (Carbon $c) {
                 $hour = $c->format('g');
@@ -1235,6 +1545,7 @@ class WorkloadCascadingService
                 return "{$hour}:{$min} {$period}";
             };
 
+            unset($itemData['source_order']);
             $itemData['order_index'] = $index + 1;
             $itemData['start_time'] = $slotStart->format('H:i');
             $itemData['end_time'] = $slotEnd->format('H:i');
@@ -1252,10 +1563,34 @@ class WorkloadCascadingService
         $remainingHours = max(0.0, round($roundedTotal - $roundedCompleted, 2));
 
         $userCapacity = $this->getUserDailyCapacity($user);
+        $freeCapacityHours = max(0.0, round($userCapacity - $roundedTotal, 2));
+        $capacityPercentage = $userCapacity > 0 ? (int) round(($roundedTotal / $userCapacity) * 100) : 0;
         $nextWorkingDay = $this->getNextWorkingDay($targetCarbon, $user)->toDateString();
         $isWorkingDayToday = $user ? $user->isWorkingDay($targetDate) : true;
         $effectiveSchedule = $user ? $user->getEffectiveSchedule() : ['working_days' => ['saturday', 'sunday', 'monday', 'tuesday', 'wednesday', 'thursday']];
         $activeLeave = $user ? $activeLeavesByUser->get($user->id) : null;
+        $overdueCarryover = $isToday
+            ? $this->buildOverdueCarryover($userId, $targetDate)
+            : ['count' => 0, 'total_hours' => 0.0, 'items' => []];
+
+        ['week_strip' => $weekStrip, 'shift_target_days' => $shiftTargetDays] = $user
+            ? $this->buildWeekStripAndShiftTargets($user, $targetCarbon, $overloadThresholdPct, $arabicDays, $arabicMonths, $roundedTotal)
+            : ['week_strip' => [], 'shift_target_days' => []];
+
+        if ($isManager) {
+            foreach ($employeesList as &$empRow) {
+                if ((int) $empRow['id'] === $userId) {
+                    $empRow['total_hours_today'] = $roundedTotal;
+                    $empRow['max_daily_capacity'] = $userCapacity;
+                    $empRow['free_capacity_hours'] = $freeCapacityHours;
+                    $empRow['capacity_percentage'] = $capacityPercentage;
+                    $empRow['is_overloaded'] = ($roundedTotal > ($userCapacity * ($overloadThresholdPct / 100.0)));
+                    $empRow['is_working_day'] = $isWorkingDayToday;
+                    break;
+                }
+            }
+            unset($empRow);
+        }
 
         return [
             'user' => $user ? [
@@ -1289,23 +1624,639 @@ class WorkloadCascadingService
                 'total_hours_today' => $roundedTotal,
                 'completed_hours' => $roundedCompleted,
                 'remaining_hours' => $remainingHours,
+                'free_capacity_hours' => $freeCapacityHours,
                 'max_daily_capacity' => $userCapacity,
-                'capacity_percentage' => (int) round(($roundedTotal / $userCapacity) * 100),
+                'capacity_percentage' => $capacityPercentage,
                 'overload_hours' => max(0.0, round($roundedTotal - $userCapacity, 2)),
-                'is_overloaded' => ($roundedTotal > ($userCapacity * ((float) app(\App\Services\SettingService::class)->get('overload_threshold_percentage', 100) / 100.0))),
+                'is_overloaded' => ($roundedTotal > ($userCapacity * ($overloadThresholdPct / 100.0))),
                 'is_working_day_today' => $isWorkingDayToday,
                 'is_on_leave_today' => (bool) $activeLeave,
                 'next_working_day' => $nextWorkingDay,
                 'total_tasks_count' => count($timelineItems),
                 'completed_tasks_count' => count(array_filter($timelineItems, fn($t) => $t['is_completed'])),
                 'in_progress_tasks_count' => count(array_filter($timelineItems, fn($t) => $t['status'] === 'in_progress')),
-                'pending_tasks_count' => count(array_filter($timelineItems, fn($t) => in_array($t['status'], ['pending', 'not_started']))),
+                'pending_tasks_count' => count(array_filter($timelineItems, fn($t) => $t['status'] === 'pending')),
+                'rejected_tasks_count' => count(array_filter($timelineItems, fn($t) => $t['status'] === 'rejected')),
                 'shifted_tasks_count' => $shiftedTasksCount,
                 'shifted_in_hours' => round($shiftedInHours, 2),
                 'shifted_out_hours' => round($shiftedOutHours, 2),
             ],
             'shifts_alerts' => $shiftsAlerts,
+            'overdue_carryover' => $overdueCarryover,
+            'week_strip' => $weekStrip,
+            'shift_target_days' => $shiftTargetDays,
             'timeline_items' => $timelineItems,
         ];
+    }
+
+    /**
+     * تجميع كل تخصيصات الساعات لمجموعات العناصر باستعلام واحد لمنع N+1
+     */
+    protected function batchLoadItemAllocations(int $userId, $planPosts, $tasks, $quickTasks)
+    {
+        $postIds = $planPosts->pluck('id')->filter()->unique()->values()->all();
+        $taskIds = $tasks->pluck('id')->filter()->unique()->values()->all();
+        $quickTaskIds = $quickTasks->pluck('id')->filter()->unique()->values()->all();
+
+        if (empty($postIds) && empty($taskIds) && empty($quickTaskIds)) {
+            return collect();
+        }
+
+        return TaskWorkloadAllocation::where('user_id', $userId)
+            ->where(function ($q) use ($postIds, $taskIds, $quickTaskIds) {
+                if (!empty($postIds)) {
+                    $q->orWhere(fn ($sub) => $sub->where('allocatable_type', 'plan_post')->whereIn('allocatable_id', $postIds));
+                }
+                if (!empty($taskIds)) {
+                    $q->orWhere(fn ($sub) => $sub->where('allocatable_type', 'task')->whereIn('allocatable_id', $taskIds));
+                }
+                if (!empty($quickTaskIds)) {
+                    $q->orWhere(fn ($sub) => $sub->where('allocatable_type', 'quick_task')->whereIn('allocatable_id', $quickTaskIds));
+                }
+            })
+            ->orderBy('work_date')
+            ->get()
+            ->groupBy(fn ($a) => "{$a->allocatable_type}_{$a->allocatable_id}");
+    }
+
+    /**
+     * توحيد تسمية حالة المهمة بين العربية والإنجليزية لعناصر لوحة اليوم
+     */
+    protected function normalizeBoardItemStatus($item, string $type, bool $isCompleted): string
+    {
+        $raw = mb_strtolower(trim((string) ($item->status ?? 'pending')));
+
+        if ($type === 'plan_post' && ($item->manager_review_status === 'مرفوض' || $item->review_status === 'مرفوض')) {
+            return 'rejected';
+        }
+        if (in_array($raw, ['rejected', 'مرفوض', 'مرفوضة'], true)) {
+            return 'rejected';
+        }
+        if ($isCompleted) {
+            return 'completed';
+        }
+        if (in_array($raw, ['in_progress', 'جاري التنفيذ', 'قيد التنفيذ'], true)) {
+            return 'in_progress';
+        }
+        if (in_array($raw, ['under_review', 'تحت المراجعة', 'قيد المراجعة', 'بانتظار المراجعة'], true)) {
+            return 'under_review';
+        }
+
+        return 'pending';
+    }
+
+    /**
+     * حصر المهام والمنشورات المتأخرة غير المجدولة بعد في اليوم الحالي أو المستقبل
+     */
+    protected function buildOverdueCarryover(int $userId, string $todayStr): array
+    {
+        $overduePosts = PlanPost::operationalActive()
+            ->with(['plan.client'])
+            ->where('designer_id', $userId)
+            ->whereNull('final_delivered_at')
+            ->where(function ($q) {
+                $q->whereNull('delivered_at')
+                  ->orWhere('manager_review_status', 'مرفوض')
+                  ->orWhere('review_status', 'مرفوض');
+            })
+            ->where(function ($q) {
+                $q->whereNull('actual_publish_status')
+                  ->orWhere('actual_publish_status', '!=', 'تم النشر');
+            })
+            ->where(function ($q) use ($todayStr) {
+                $q->where(fn ($sub) => $sub->whereNotNull('deadline')->whereDate('deadline', '<', $todayStr))
+                  ->orWhere(fn ($sub) => $sub->whereNull('deadline')->whereNotNull('target_date')->whereDate('target_date', '<', $todayStr));
+            })
+            ->get();
+
+        $overdueTasks = Task::whereProjectActive()
+            ->with('project')
+            ->where('assigned_to', $userId)
+            ->where('status', '!=', 'completed')
+            ->whereNotNull('due_date')
+            ->whereDate('due_date', '<', $todayStr)
+            ->get();
+
+        $overdueQuickTasks = QuickTask::active()
+            ->with(['creator'])
+            ->where('assigned_to', $userId)
+            ->where('status', '!=', 'completed')
+            ->whereNotNull('deadline')
+            ->whereDate('deadline', '<', $todayStr)
+            ->get();
+
+        $allocsByItem = $this->batchLoadItemAllocations($userId, $overduePosts, $overdueTasks, $overdueQuickTasks);
+        $todayCarbon = Carbon::parse($todayStr)->startOfDay();
+        $items = collect();
+
+        $collectOverdue = function ($item, string $type) use ($todayStr, $todayCarbon, $allocsByItem, &$items) {
+            $totalEst = $this->getItemEstimatedHours($item, $type);
+            $allocKey = "{$type}_{$item->id}";
+            $scheduledFromTodayHours = (float) $allocsByItem->get($allocKey, collect())
+                ->filter(fn ($a) => Carbon::parse($a->work_date)->toDateString() >= $todayStr)
+                ->sum('allocated_hours');
+
+            $remainingOverdueHours = max(0.0, round($totalEst - $scheduledFromTodayHours, 2));
+            if ($remainingOverdueHours <= 0) {
+                return;
+            }
+
+            $originDate = null;
+            if ($type === 'plan_post') {
+                $originDate = $item->deadline
+                    ? Carbon::parse($item->deadline)->toDateString()
+                    : ($item->target_date ? Carbon::parse($item->target_date)->toDateString() : $todayStr);
+            } elseif ($type === 'task') {
+                $originDate = Carbon::parse($item->due_date)->toDateString();
+            } else {
+                $originDate = Carbon::parse($item->deadline)->toDateString();
+            }
+
+            $daysOverdue = max(1, (int) Carbon::parse($originDate)->startOfDay()->diffInDays($todayCarbon));
+
+            $subtitle = '';
+            $route = '/today-board';
+            if ($type === 'plan_post') {
+                $clientName = $item->plan?->client?->name ?? '';
+                $subtitle = $item->plan?->name ?? $item->plan?->title ?? ($clientName ? "خطة: {$clientName}" : '');
+                $route = $item->content_plan_id ? "/plan-board/{$item->content_plan_id}?postId={$item->id}" : '/my-tasks';
+            } elseif ($type === 'task') {
+                $subtitle = $item->project?->name ? "مشروع: {$item->project->name}" : '';
+                $route = $item->project_id ? "/projects/{$item->project_id}?task_id={$item->id}" : '/projects';
+            } else {
+                $subtitle = $item->creator ? "بواسطة: {$item->creator->name}" : 'مهمة سريعة';
+                $route = "/quick-tasks?task_id={$item->id}";
+            }
+
+            $items->push([
+                'id' => $item->id,
+                'unique_key' => $allocKey,
+                'task_type' => $type,
+                'type_label' => $type === 'plan_post' ? 'منشور خطة' : ($type === 'task' ? 'مهمة مشروع' : 'مهمة سريعة'),
+                'title' => $item->title ?? $this->getItemTitle($item, $type),
+                'subtitle' => $subtitle,
+                'status' => $this->normalizeBoardItemStatus($item, $type, false),
+                'is_urgent' => (bool) ($item->is_urgent ?? false),
+                'overdue_hours' => $remainingOverdueHours,
+                'total_estimated_hours' => round($totalEst, 2),
+                'origin_date' => $originDate,
+                'days_overdue' => $daysOverdue,
+                'content_plan_id' => $type === 'plan_post' ? ($item->content_plan_id ?? $item->plan?->id) : null,
+                'project_id' => $type === 'task' ? ($item->project_id ?? $item->project?->id) : null,
+                'route' => $route,
+            ]);
+        };
+
+        foreach ($overduePosts as $p) $collectOverdue($p, 'plan_post');
+        foreach ($overdueTasks as $t) $collectOverdue($t, 'task');
+        foreach ($overdueQuickTasks as $q) $collectOverdue($q, 'quick_task');
+
+        $sorted = $items->sort(function ($a, $b) {
+            if ($a['is_urgent'] !== $b['is_urgent']) {
+                return $a['is_urgent'] ? -1 : 1;
+            }
+            if (($a['status'] === 'rejected') !== ($b['status'] === 'rejected')) {
+                return $a['status'] === 'rejected' ? -1 : 1;
+            }
+            return $b['days_overdue'] <=> $a['days_overdue'];
+        })->values();
+
+        return [
+            'count' => $sorted->count(),
+            'total_hours' => round((float) $sorted->sum('overdue_hours'), 2),
+            'items' => $sorted->take(20)->all(),
+        ];
+    }
+
+    /**
+     * حساب الساعات المقدرة لمنشور خطة باستخدام قائمة تقديرات محملة مسبقاً
+     */
+    public function resolvePostEstimatedHoursFast(PlanPost $post, $estimates = null): float
+    {
+        $estimates = $estimates ?? PlanItemEstimate::all(['name', 'estimated_hours']);
+        if ($post->estimated_hours && $post->estimated_hours > 0) {
+            return (float) $post->estimated_hours;
+        }
+
+        if (!empty($post->post_type)) {
+            $trimmedType = trim((string) $post->post_type);
+            $lowerType = strtolower($trimmedType);
+
+            $exact = $estimates->first(fn ($e) => strtolower(trim((string) $e->name)) === $lowerType);
+            if ($exact && $exact->estimated_hours > 0) {
+                return (float) $exact->estimated_hours;
+            }
+
+            $partial = $estimates->first(fn ($e) => str_contains(strtolower((string) $e->name), $lowerType));
+            if ($partial && $partial->estimated_hours > 0) {
+                return (float) $partial->estimated_hours;
+            }
+
+            if (str_contains($lowerType, 'video') || str_contains($lowerType, 'reels') || str_contains($lowerType, 'shorts') || str_contains($post->post_type, 'فيديو')) {
+                return 4.0;
+            }
+            if (str_contains($lowerType, 'carousel') || str_contains($post->post_type, 'كاروسيل')) {
+                return 2.5;
+            }
+            if (str_contains($lowerType, 'motion') || str_contains($post->post_type, 'موشن')) {
+                return 5.0;
+            }
+            if (str_contains($lowerType, 'story') || str_contains($post->post_type, 'ستوري')) {
+                return 1.0;
+            }
+        }
+
+        return 2.0;
+    }
+
+    /**
+     * حساب ملخص الحِمل اليومي لقائمة موظفين في تاريخ محدد باستعلامات مجمّعة (بدون N+1)
+     */
+    protected function computeUsersDayLoads($users, string $targetDate, float $overloadThresholdPct): array
+    {
+        $userIds = $users->pluck('id')->filter()->unique()->values()->all();
+        if (empty($userIds)) {
+            return [];
+        }
+
+        $estimates = PlanItemEstimate::all(['name', 'estimated_hours']);
+
+        $dayAllocs = TaskWorkloadAllocation::whereIn('user_id', $userIds)
+            ->whereDate('work_date', $targetDate)
+            ->get();
+
+        $dayAllocsByUserKey = $dayAllocs->groupBy(fn ($a) => "{$a->user_id}_{$a->allocatable_type}_{$a->allocatable_id}");
+
+        $posts = PlanPost::operationalActive()
+            ->whereIn('designer_id', $userIds)
+            ->where(function ($q) use ($targetDate) {
+                $q->whereDate('deadline', $targetDate)
+                  ->orWhere(fn ($sub) => $sub->whereNull('deadline')->whereDate('target_date', $targetDate));
+            })
+            ->get(['id', 'designer_id', 'estimated_hours', 'post_type']);
+
+        $tasks = Task::whereProjectActive()
+            ->whereIn('assigned_to', $userIds)
+            ->whereDate('due_date', $targetDate)
+            ->get(['id', 'assigned_to', 'estimated_hours']);
+
+        $quickTasks = QuickTask::active()
+            ->whereIn('assigned_to', $userIds)
+            ->whereDate('deadline', $targetDate)
+            ->get(['id', 'assigned_to', 'estimated_hours']);
+
+        // جلب أي عناصر لها تخصيص صريح في اليوم (shifted_in) وليست ضمن نتائج التاريخ الأصلي
+        $postIds = $posts->pluck('id')->all();
+        $taskIds = $tasks->pluck('id')->all();
+        $quickTaskIds = $quickTasks->pluck('id')->all();
+
+        $missingPostIds = $dayAllocs->where('allocatable_type', 'plan_post')->pluck('allocatable_id')->diff($postIds)->values()->all();
+        $missingTaskIds = $dayAllocs->where('allocatable_type', 'task')->pluck('allocatable_id')->diff($taskIds)->values()->all();
+        $missingQtIds = $dayAllocs->where('allocatable_type', 'quick_task')->pluck('allocatable_id')->diff($quickTaskIds)->values()->all();
+
+        if (!empty($missingPostIds)) {
+            $posts = $posts->concat(PlanPost::operationalActive()->whereIn('id', $missingPostIds)->get(['id', 'designer_id', 'estimated_hours', 'post_type']));
+        }
+        if (!empty($missingTaskIds)) {
+            $tasks = $tasks->concat(Task::whereProjectActive()->whereIn('id', $missingTaskIds)->get(['id', 'assigned_to', 'estimated_hours']));
+        }
+        if (!empty($missingQtIds)) {
+            $quickTasks = $quickTasks->concat(QuickTask::active()->whereIn('id', $missingQtIds)->get(['id', 'assigned_to', 'estimated_hours']));
+        }
+
+        $activePostIds = $posts->pluck('id')->flip();
+        $activeTaskIds = $tasks->pluck('id')->flip();
+        $activeQtIds = $quickTasks->pluck('id')->flip();
+
+        $otherAllocs = TaskWorkloadAllocation::whereIn('user_id', $userIds)
+            ->whereDate('work_date', '!=', $targetDate)
+            ->where(function ($q) use ($activePostIds, $activeTaskIds, $activeQtIds) {
+                if ($activePostIds->isNotEmpty()) {
+                    $q->orWhere(fn ($s) => $s->where('allocatable_type', 'plan_post')->whereIn('allocatable_id', $activePostIds->keys()->all()));
+                }
+                if ($activeTaskIds->isNotEmpty()) {
+                    $q->orWhere(fn ($s) => $s->where('allocatable_type', 'task')->whereIn('allocatable_id', $activeTaskIds->keys()->all()));
+                }
+                if ($activeQtIds->isNotEmpty()) {
+                    $q->orWhere(fn ($s) => $s->where('allocatable_type', 'quick_task')->whereIn('allocatable_id', $activeQtIds->keys()->all()));
+                }
+            })
+            ->get()
+            ->groupBy(fn ($a) => "{$a->user_id}_{$a->allocatable_type}_{$a->allocatable_id}");
+
+        $hoursByUser = array_fill_keys($userIds, 0.0);
+
+        $accumulateItem = function (int $uId, string $type, int $itemId, float $totalEst) use ($dayAllocsByUserKey, $otherAllocs, &$hoursByUser) {
+            $key = "{$uId}_{$type}_{$itemId}";
+            $allocGroup = $dayAllocsByUserKey->get($key);
+            if ($allocGroup && $allocGroup->isNotEmpty()) {
+                $hoursByUser[$uId] += (float) $allocGroup->first()->allocated_hours;
+                return;
+            }
+            $otherSum = (float) ($otherAllocs->get($key)?->sum('allocated_hours') ?? 0.0);
+            $hoursByUser[$uId] += max(0.0, round($totalEst - $otherSum, 2));
+        };
+
+        $seenKeys = [];
+        foreach ($posts as $p) {
+            if ($p->designer_id && isset($hoursByUser[(int) $p->designer_id])) {
+                $seenKeys["{$p->designer_id}_plan_post_{$p->id}"] = true;
+                $accumulateItem((int) $p->designer_id, 'plan_post', (int) $p->id, $this->resolvePostEstimatedHoursFast($p, $estimates));
+            }
+        }
+        foreach ($tasks as $t) {
+            if ($t->assigned_to && isset($hoursByUser[(int) $t->assigned_to])) {
+                $seenKeys["{$t->assigned_to}_task_{$t->id}"] = true;
+                $accumulateItem((int) $t->assigned_to, 'task', (int) $t->id, $this->getTaskEstimatedHours($t));
+            }
+        }
+        foreach ($quickTasks as $q) {
+            if ($q->assigned_to && isset($hoursByUser[(int) $q->assigned_to])) {
+                $seenKeys["{$q->assigned_to}_quick_task_{$q->id}"] = true;
+                $accumulateItem((int) $q->assigned_to, 'quick_task', (int) $q->id, $this->getQuickTaskEstimatedHours($q));
+            }
+        }
+
+        // دعم تخصيصات صريحة لنشاطات مُحالة ليوم محدد حتى لو اختلف المالك المسجل تاريخياً أو لم يُكرر
+        foreach ($dayAllocs as $alloc) {
+            $k = "{$alloc->user_id}_{$alloc->allocatable_type}_{$alloc->allocatable_id}";
+            if (isset($seenKeys[$k])) {
+                continue;
+            }
+            $isActive = match ($alloc->allocatable_type) {
+                'plan_post' => $activePostIds->has($alloc->allocatable_id),
+                'task' => $activeTaskIds->has($alloc->allocatable_id),
+                'quick_task' => $activeQtIds->has($alloc->allocatable_id),
+                default => false,
+            };
+            if ($isActive && isset($hoursByUser[(int) $alloc->user_id])) {
+                $seenKeys[$k] = true;
+                $hoursByUser[(int) $alloc->user_id] += (float) $alloc->allocated_hours;
+            }
+        }
+
+        $result = [];
+        foreach ($users as $emp) {
+            $capacity = $this->getUserDailyCapacity($emp);
+            $total = round($hoursByUser[$emp->id] ?? 0.0, 2);
+            $result[$emp->id] = [
+                'total_hours_today' => $total,
+                'max_daily_capacity' => $capacity,
+                'free_capacity_hours' => max(0.0, round($capacity - $total, 2)),
+                'capacity_percentage' => $capacity > 0 ? (int) round(($total / $capacity) * 100) : 0,
+                'is_overloaded' => ($total > ($capacity * ($overloadThresholdPct / 100.0))),
+                'is_working_day' => $emp->isWorkingDay($targetDate),
+            ];
+        }
+
+        return $result;
+    }
+
+    /**
+     * بناء شريط سعة الأسبوع وأيام الترحيل المرشحة للموظف باستخدام استعلامات مجمعة
+     */
+    protected function buildWeekStripAndShiftTargets(
+        User $user,
+        Carbon $targetCarbon,
+        float $overloadThresholdPct,
+        array $arabicDays,
+        array $arabicMonths,
+        float $selectedDayTotalHours
+    ): array {
+        $targetDate = $targetCarbon->toDateString();
+        $todayStr = Carbon::today()->toDateString();
+
+        $weekStripDates = [];
+        for ($offset = -1; $offset <= 5; $offset++) {
+            $weekStripDates[] = $targetCarbon->copy()->addDays($offset)->toDateString();
+        }
+
+        $shiftCandidateDates = [];
+        for ($offset = 0; $offset <= 14; $offset++) {
+            $cand = Carbon::today()->addDays($offset);
+            $candStr = $cand->toDateString();
+            if ($candStr === $targetDate) {
+                continue;
+            }
+            if ($user->isWorkingDay($cand)) {
+                $shiftCandidateDates[] = $candStr;
+                if (count($shiftCandidateDates) >= 7) {
+                    break;
+                }
+            }
+        }
+
+        $allDates = array_values(array_unique(array_merge($weekStripDates, $shiftCandidateDates)));
+        $loadsByDate = $this->computeUserDatesLoads($user, $allDates, $overloadThresholdPct);
+        $loadsByDate[$targetDate]['total_hours'] = $selectedDayTotalHours;
+        $userCapacity = $this->getUserDailyCapacity($user);
+        $loadsByDate[$targetDate]['free_capacity_hours'] = max(0.0, round($userCapacity - $selectedDayTotalHours, 2));
+        $loadsByDate[$targetDate]['capacity_percentage'] = $userCapacity > 0 ? (int) round(($selectedDayTotalHours / $userCapacity) * 100) : 0;
+        $loadsByDate[$targetDate]['is_overloaded'] = ($selectedDayTotalHours > ($userCapacity * ($overloadThresholdPct / 100.0)));
+
+        $weekStrip = [];
+        foreach ($weekStripDates as $d) {
+            $c = Carbon::parse($d);
+            $load = $loadsByDate[$d];
+            $weekStrip[] = [
+                'date' => $d,
+                'day_name_ar' => $arabicDays[$c->format('l')] ?? $c->format('l'),
+                'day_number' => (int) $c->format('j'),
+                'month_name_ar' => $arabicMonths[(int) $c->format('n')] ?? $c->format('F'),
+                'is_working_day' => $load['is_working_day'],
+                'is_on_leave' => $load['is_on_leave'],
+                'is_selected' => ($d === $targetDate),
+                'is_today' => ($d === $todayStr),
+                'is_past' => ($d < $todayStr),
+                'total_hours' => $load['total_hours'],
+                'max_daily_capacity' => $userCapacity,
+                'free_capacity_hours' => $load['free_capacity_hours'],
+                'capacity_percentage' => $load['capacity_percentage'],
+                'is_overloaded' => $load['is_overloaded'],
+            ];
+        }
+
+        $shiftTargetDays = [];
+        foreach ($shiftCandidateDates as $d) {
+            $c = Carbon::parse($d);
+            $load = $loadsByDate[$d];
+            $dayAr = $arabicDays[$c->format('l')] ?? $c->format('l');
+            $monthAr = $arabicMonths[(int) $c->format('n')] ?? $c->format('F');
+            $shiftTargetDays[] = [
+                'date' => $d,
+                'day_name_ar' => $dayAr,
+                'label_ar' => "{$dayAr} {$c->format('j')} {$monthAr}",
+                'is_on_leave' => $load['is_on_leave'],
+                'total_hours' => $load['total_hours'],
+                'max_daily_capacity' => $userCapacity,
+                'free_capacity_hours' => $load['free_capacity_hours'],
+                'capacity_percentage' => $load['capacity_percentage'],
+                'is_overloaded' => $load['is_overloaded'],
+            ];
+        }
+
+        return [
+            'week_strip' => $weekStrip,
+            'shift_target_days' => $shiftTargetDays,
+        ];
+    }
+
+    /**
+     * حساب سعة وحِمل موظف واحد عبر مصفوفة تواريخ باستعلامات مجمّعة
+     */
+    protected function computeUserDatesLoads(User $user, array $dates, float $overloadThresholdPct): array
+    {
+        $minDate = min($dates);
+        $maxDate = max($dates);
+        $dateSet = array_flip($dates);
+        $userId = (int) $user->id;
+        $userCapacity = $this->getUserDailyCapacity($user);
+        $estimates = PlanItemEstimate::all(['name', 'estimated_hours']);
+
+        // الإجازات المعتمدة المتقاطعة مع النطاق الزمني
+        $leaves = collect();
+        try {
+            if (\Illuminate\Support\Facades\Schema::hasTable('leave_requests')) {
+                $leaves = \App\Modules\Leaves\Models\LeaveRequest::query()
+                    ->where('user_id', $userId)
+                    ->where('status', \App\Modules\Leaves\Enums\LeaveRequestStatus::APPROVED->value)
+                    ->whereDate('start_date', '<=', $maxDate)
+                    ->whereDate('end_date', '>=', $minDate)
+                    ->get(['start_date', 'end_date']);
+            }
+        } catch (\Throwable $e) {
+            $leaves = collect();
+        }
+
+        $windowAllocs = TaskWorkloadAllocation::where('user_id', $userId)
+            ->whereDate('work_date', '>=', $minDate)
+            ->whereDate('work_date', '<=', $maxDate)
+            ->get();
+
+        $posts = PlanPost::operationalActive()
+            ->where('designer_id', $userId)
+            ->where(function ($q) use ($minDate, $maxDate) {
+                $q->where(fn ($s) => $s->whereNotNull('deadline')->whereDate('deadline', '>=', $minDate)->whereDate('deadline', '<=', $maxDate))
+                  ->orWhere(fn ($s) => $s->whereNull('deadline')->whereNotNull('target_date')->whereDate('target_date', '>=', $minDate)->whereDate('target_date', '<=', $maxDate));
+            })
+            ->get(['id', 'deadline', 'target_date', 'estimated_hours', 'post_type']);
+
+        $tasks = Task::whereProjectActive()
+            ->where('assigned_to', $userId)
+            ->whereNotNull('due_date')
+            ->whereDate('due_date', '>=', $minDate)
+            ->whereDate('due_date', '<=', $maxDate)
+            ->get(['id', 'due_date', 'estimated_hours']);
+
+        $quickTasks = QuickTask::active()
+            ->where('assigned_to', $userId)
+            ->whereNotNull('deadline')
+            ->whereDate('deadline', '>=', $minDate)
+            ->whereDate('deadline', '<=', $maxDate)
+            ->get(['id', 'deadline', 'estimated_hours']);
+
+        $missingPostIds = $windowAllocs->where('allocatable_type', 'plan_post')->pluck('allocatable_id')->diff($posts->pluck('id'))->values()->all();
+        $missingTaskIds = $windowAllocs->where('allocatable_type', 'task')->pluck('allocatable_id')->diff($tasks->pluck('id'))->values()->all();
+        $missingQtIds = $windowAllocs->where('allocatable_type', 'quick_task')->pluck('allocatable_id')->diff($quickTasks->pluck('id'))->values()->all();
+
+        if (!empty($missingPostIds)) {
+            $posts = $posts->concat(PlanPost::operationalActive()->whereIn('id', $missingPostIds)->get(['id', 'deadline', 'target_date', 'estimated_hours', 'post_type']));
+        }
+        if (!empty($missingTaskIds)) {
+            $tasks = $tasks->concat(Task::whereProjectActive()->whereIn('id', $missingTaskIds)->get(['id', 'due_date', 'estimated_hours']));
+        }
+        if (!empty($missingQtIds)) {
+            $quickTasks = $quickTasks->concat(QuickTask::active()->whereIn('id', $missingQtIds)->get(['id', 'deadline', 'estimated_hours']));
+        }
+
+        $allItemAllocs = $this->batchLoadItemAllocations($userId, $posts, $tasks, $quickTasks);
+        $windowAllocsByDate = $windowAllocs->groupBy(fn ($a) => Carbon::parse($a->work_date)->toDateString());
+
+        $activePostSet = $posts->pluck('id')->flip();
+        $activeTaskSet = $tasks->pluck('id')->flip();
+        $activeQtSet = $quickTasks->pluck('id')->flip();
+
+        $hoursByDate = array_fill_keys($dates, 0.0);
+        $countedItemDate = [];
+
+        $addNaturalItem = function (string $type, int $id, string $dateStr, float $totalEst) use ($dateSet, $allItemAllocs, &$hoursByDate, &$countedItemDate) {
+            if (!isset($dateSet[$dateStr])) {
+                return;
+            }
+            $key = "{$type}_{$id}";
+            $itemAllocs = $allItemAllocs->get($key, collect());
+            $explicitForDate = $itemAllocs->first(fn ($a) => Carbon::parse($a->work_date)->toDateString() === $dateStr);
+
+            if ($explicitForDate) {
+                $hoursByDate[$dateStr] += (float) $explicitForDate->allocated_hours;
+            } else {
+                $otherSum = (float) $itemAllocs
+                    ->filter(fn ($a) => Carbon::parse($a->work_date)->toDateString() !== $dateStr)
+                    ->sum('allocated_hours');
+                $hoursByDate[$dateStr] += max(0.0, round($totalEst - $otherSum, 2));
+            }
+            $countedItemDate["{$dateStr}_{$key}"] = true;
+        };
+
+        foreach ($posts as $p) {
+            $d = $p->deadline ? Carbon::parse($p->deadline)->toDateString() : ($p->target_date ? Carbon::parse($p->target_date)->toDateString() : null);
+            if ($d) {
+                $addNaturalItem('plan_post', (int) $p->id, $d, $this->resolvePostEstimatedHoursFast($p, $estimates));
+            }
+        }
+        foreach ($tasks as $t) {
+            if ($t->due_date) {
+                $addNaturalItem('task', (int) $t->id, Carbon::parse($t->due_date)->toDateString(), $this->getTaskEstimatedHours($t));
+            }
+        }
+        foreach ($quickTasks as $q) {
+            if ($q->deadline) {
+                $addNaturalItem('quick_task', (int) $q->id, Carbon::parse($q->deadline)->toDateString(), $this->getQuickTaskEstimatedHours($q));
+            }
+        }
+
+        // إضافة الساعات المرحّلة صراحةً لأي تاريخ داخل النطاق
+        foreach ($windowAllocsByDate as $d => $allocList) {
+            if (!isset($dateSet[$d])) {
+                continue;
+            }
+            foreach ($allocList as $alloc) {
+                $itemKey = "{$alloc->allocatable_type}_{$alloc->allocatable_id}";
+                if (isset($countedItemDate["{$d}_{$itemKey}"])) {
+                    continue;
+                }
+                $isActive = match ($alloc->allocatable_type) {
+                    'plan_post' => $activePostSet->has($alloc->allocatable_id),
+                    'task' => $activeTaskSet->has($alloc->allocatable_id),
+                    'quick_task' => $activeQtSet->has($alloc->allocatable_id),
+                    default => false,
+                };
+                if ($isActive) {
+                    $countedItemDate["{$d}_{$itemKey}"] = true;
+                    $hoursByDate[$d] += (float) $alloc->allocated_hours;
+                }
+            }
+        }
+
+        $result = [];
+        foreach ($dates as $d) {
+            $total = round($hoursByDate[$d] ?? 0.0, 2);
+            $isOnLeave = $leaves->contains(function ($lv) use ($d) {
+                $s = $lv->start_date ? Carbon::parse($lv->start_date)->toDateString() : '';
+                $e = $lv->end_date ? Carbon::parse($lv->end_date)->toDateString() : '';
+                return $s !== '' && $e !== '' && $d >= $s && $d <= $e;
+            });
+
+            $result[$d] = [
+                'total_hours' => $total,
+                'free_capacity_hours' => max(0.0, round($userCapacity - $total, 2)),
+                'capacity_percentage' => $userCapacity > 0 ? (int) round(($total / $userCapacity) * 100) : 0,
+                'is_overloaded' => ($total > ($userCapacity * ($overloadThresholdPct / 100.0))),
+                'is_working_day' => $user->isWorkingDay($d),
+                'is_on_leave' => $isOnLeave,
+            ];
+        }
+
+        return $result;
     }
 }

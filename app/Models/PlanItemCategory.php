@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Services\CatalogCache;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Spatie\Activitylog\LogOptions;
@@ -25,6 +26,13 @@ class PlanItemCategory extends Model
             ->dontSubmitEmptyLogs()
             ->useLogName('PlanItemCategory')
             ->setDescriptionForEvent(fn(string $eventName) => "تم {$eventName} نوع خطة في الإعدادات");
+    }
+
+    protected static function booted(): void
+    {
+        $invalidate = static fn () => CatalogCache::bump(CatalogCache::DOMAIN_PLAN_CATEGORIES_OPTIONS);
+        static::saved($invalidate);
+        static::deleted($invalidate);
     }
 
     public function items()

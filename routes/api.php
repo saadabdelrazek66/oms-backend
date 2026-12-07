@@ -33,6 +33,7 @@ Route::middleware(['auth:sanctum'])->group(function () {
 
     Route::get('/content-plans/{plan}/posts', [PlanPostController::class, 'index']);
     Route::post('/content-plans/{plan}/posts', [PlanPostController::class, 'store']);
+    Route::get('/plan-posts/{post}', [PlanPostController::class, 'show']);
     Route::put('/plan-posts/{post}', [PlanPostController::class, 'update']);
     Route::post('/plan-posts/{post}/review', [PlanPostController::class, 'review']);
 
@@ -184,6 +185,7 @@ Route::middleware(['auth:sanctum'])->group(function () {
     Route::get('/dashboard/manager/drilldown', [App\Http\Controllers\Api\ManagerDashboardController::class, 'drilldown']);
 
     Route::get('/system-logs', [App\Http\Controllers\Api\SystemLogController::class, 'index'])->middleware('permission:logs.view');
+    Route::get('/system-logs/{id}', [App\Http\Controllers\Api\SystemLogController::class, 'show'])->whereNumber('id')->middleware('permission:logs.view');
     Route::delete('/system-logs', [App\Http\Controllers\Api\SystemLogController::class, 'destroy']);
 
     // سلة المهملات (Trash / Recovery Center) - خاص بالمدير فقط

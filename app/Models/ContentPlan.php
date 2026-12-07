@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Services\CatalogCache;
 use App\Traits\Archivable;
 use Carbon\CarbonPeriod;
 use Illuminate\Database\Eloquent\Model;
@@ -115,6 +116,14 @@ class ContentPlan extends Model
                 }
             }
         });
+
+        $invalidate = static function (): void {
+            CatalogCache::bump(CatalogCache::DOMAIN_CONTENT_PLANS_OPTIONS);
+            CatalogCache::bump(CatalogCache::DOMAIN_MANAGER_DASHBOARD);
+        };
+        static::saved($invalidate);
+        static::deleted($invalidate);
+        static::restored($invalidate);
     }
 
     // --- دالة مساعدة لتوليد اسم الخطة بذكاء ---

@@ -23,7 +23,7 @@ class AttendancePolicyService
      */
     public function update(array $input, User $actor): AttendancePolicy
     {
-        $policy = AttendancePolicy::current();
+        $policy = AttendancePolicy::query()->orderBy('id')->first() ?? AttendancePolicy::current();
         $limits = config('attendance.validation', []);
 
         if (array_key_exists('allowed_office_ips', $input)) {

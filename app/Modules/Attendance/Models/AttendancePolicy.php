@@ -4,6 +4,7 @@ namespace App\Modules\Attendance\Models;
 
 use App\Models\User;
 use App\Modules\Attendance\Enums\OnsiteVerificationMode;
+use App\Services\CatalogCache;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
@@ -56,19 +57,32 @@ class AttendancePolicy extends Model
         return $this->belongsTo(User::class, 'updated_by');
     }
 
+    protected static function booted(): void
+    {
+        static::saved(fn () => CatalogCache::bump(CatalogCache::DOMAIN_ATTENDANCE_POLICY));
+        static::deleted(fn () => CatalogCache::bump(CatalogCache::DOMAIN_ATTENDANCE_POLICY));
+    }
+
     /**
      * Retrieve the singleton attendance policy row, creating it with defaults if missing.
      */
     public static function current(): self
     {
-        $policy = self::query()->orderBy('id')->first();
-        if ($policy) {
-            return $policy;
-        }
+        return CatalogCache::rememberVersioned(
+            CatalogCache::DOMAIN_ATTENDANCE_POLICY,
+            'current',
+            600,
+            function (): self {
+                $policy = self::query()->orderBy('id')->first();
+                if ($policy) {
+                    return $policy;
+                }
 
-        return self::query()->create(array_merge(
-            ['allowed_office_ips' => []],
-            config('attendance.defaults', [])
-        ));
+                return self::query()->create(array_merge(
+                    ['allowed_office_ips' => []],
+                    config('attendance.defaults', [])
+                ));
+            }
+        );
     }
 }

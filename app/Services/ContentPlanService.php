@@ -54,6 +54,8 @@ class ContentPlanService
                 $plan->users()->attach($id, ['task_role' => 'executor']);
             }
         }
+
+        CatalogCache::bump(CatalogCache::DOMAIN_CONTENT_PLANS_OPTIONS);
     }
 
 public function submitForReview(ContentPlan $plan, $userId, string $link, ?string $notes = null)

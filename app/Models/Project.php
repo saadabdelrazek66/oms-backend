@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Services\CatalogCache;
 use App\Traits\Archivable;
 use Illuminate\Database\Eloquent\Model;
 use Spatie\Activitylog\LogOptions;
@@ -22,6 +23,14 @@ class Project extends Model
 
 
     protected $appends = ['progress'];
+
+    protected static function booted(): void
+    {
+        $invalidate = static fn () => CatalogCache::bump(CatalogCache::DOMAIN_MANAGER_DASHBOARD);
+        static::saved($invalidate);
+        static::deleted($invalidate);
+        static::restored($invalidate);
+    }
 
     public function getActivitylogOptions(): LogOptions
     {

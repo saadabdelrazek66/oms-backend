@@ -154,24 +154,25 @@ class WorkloadController extends Controller
             $targetUserId = $currentUser->id;
         }
 
-        $targetUser = \App\Models\User::find($targetUserId);
+        $targetUser = \App\Models\User::with('departments:id,name,weekend_days')->find($targetUserId);
         $start = $request->input('start_date') ? Carbon::parse($request->input('start_date')) : Carbon::today();
         
-        $days = [];
+        $targetDates = [];
         $curr = $start->copy();
-        $targetWorkingDaysCount = ($targetUser && is_array($targetUser->working_days) && count($targetUser->working_days) > 0)
-            ? count($targetUser->working_days)
-            : 6;
+        $effectiveSchedule = $targetUser ? $targetUser->getEffectiveSchedule() : ['working_days' => ['saturday', 'sunday', 'monday', 'tuesday', 'wednesday', 'thursday']];
+        $targetWorkingDaysCount = max(1, count($effectiveSchedule['working_days'] ?? []));
 
         $safety = 0;
-        while (count($days) < $targetWorkingDaysCount && $safety < 14) {
+        while (count($targetDates) < $targetWorkingDaysCount && $safety < 14) {
             $safety++;
             $isWorking = $targetUser ? $targetUser->isWorkingDay($curr) : !$curr->isFriday();
             if ($isWorking) {
-                $days[] = $this->workloadService->getEmployeeDaySchedule((int) $targetUserId, $curr->toDateString());
+                $targetDates[] = $curr->toDateString();
             }
             $curr->addDay();
         }
+
+        $days = $this->workloadService->getEmployeeMultiDaySchedules((int) $targetUserId, $targetDates, $targetUser);
 
         return response()->json([
             'success' => true,
@@ -323,14 +324,16 @@ class WorkloadController extends Controller
     }
 
     /**
-     * استرجاع الساعات المشفتة لمهمة معينة
+     * استرجاع الساعات المشفتة لمهمة معينة (من تاريخ هدف واحد أو كل الساعات المشفتة من تاريخ مصدر)
      */
     public function restoreShiftedHours(Request $request)
     {
         $request->validate([
             'task_type' => 'required|in:plan_post,task,quick_task',
             'task_id' => 'required|integer',
-            'target_date' => 'required|date',
+            'target_date' => 'required_without:from_date|nullable|date',
+            'from_date' => 'nullable|date',
+            'restore_all' => 'nullable|boolean',
             'user_id' => 'nullable|exists:users,id',
         ]);
 
@@ -349,12 +352,24 @@ class WorkloadController extends Controller
         }
 
         try {
-            $result = $this->workloadService->restoreShiftedHours(
-                $targetUserId,
-                $taskType,
-                $taskId,
-                $request->input('target_date')
-            );
+            $restoreAll = (bool) $request->boolean('restore_all');
+            $fromDate = $request->input('from_date');
+
+            if (($restoreAll && $fromDate) || (!$request->filled('target_date') && $fromDate)) {
+                $result = $this->workloadService->restoreAllShiftedHoursFromDate(
+                    $targetUserId,
+                    $taskType,
+                    $taskId,
+                    $fromDate
+                );
+            } else {
+                $result = $this->workloadService->restoreShiftedHours(
+                    $targetUserId,
+                    $taskType,
+                    $taskId,
+                    $request->input('target_date')
+                );
+            }
 
             return response()->json([
                 'success' => true,

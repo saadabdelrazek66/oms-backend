@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Models\Permission;
+use App\Services\CatalogCache;
 use App\Services\PermissionPresetService;
 
 // use Illuminate\Contracts\Auth\MustVerifyEmail;
@@ -287,6 +288,17 @@ class User extends Authenticatable
 
         $userCodes = $this->getPermissionCodes();
         return !empty(array_intersect($permissionCodes, $userCodes));
+    }
+
+    protected static function booted(): void
+    {
+        $invalidate = static function (): void {
+            CatalogCache::bump(CatalogCache::DOMAIN_USERS_OPTIONS);
+            CatalogCache::bump(CatalogCache::DOMAIN_MANAGER_DASHBOARD);
+        };
+        static::saved($invalidate);
+        static::deleted($invalidate);
+        static::restored($invalidate);
     }
 
     public function financialCommissions()

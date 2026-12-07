@@ -11,6 +11,7 @@ use App\Models\ContentPlan;
 use App\Models\PlanPost;
 use App\Models\User;
 use App\Modules\QuickTasks\Models\QuickTask;
+use App\Services\CatalogCache;
 use Carbon\Carbon;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Str;
@@ -73,8 +74,28 @@ class ManagerDashboardController extends Controller
             return response()->json(['message' => 'غير مصرح لك بالوصول'], 403);
         }
 
-        $now = Carbon::now();
         $horizon = $this->parseTimeHorizon($request);
+        if ($request->boolean('refresh')) {
+            CatalogCache::bump(CatalogCache::DOMAIN_MANAGER_DASHBOARD);
+        }
+
+        $todayKey = Carbon::today()->toDateString();
+        $dataPayload = CatalogCache::rememberVersioned(
+            CatalogCache::DOMAIN_MANAGER_DASHBOARD,
+            "index_{$horizon['range']}_{$todayKey}",
+            60,
+            fn (): array => $this->buildDashboardData($horizon)
+        );
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $dataPayload,
+        ]);
+    }
+
+    private function buildDashboardData(array $horizon): array
+    {
+        $now = Carbon::now();
         $startDate = $horizon['start_date'];
         $endDate = $horizon['end_date'];
 
@@ -185,7 +206,7 @@ class ManagerDashboardController extends Controller
 
         $totalAllTimePending = $allPlansUnderReviewCount + $allPostsAwaitingManagerCount + $allQuickTasksPendingCount;
 
-        // تطبيق الفلتر الزمني على Action Hub إذا لم يكن 'all'
+        // تطبيق الفلتر الزمني على Action Hub إذا لم يكن 'all' (وتجنب تكرار COUNT عند range=all)
         if ($startDate && $endDate) {
             $plansAwaitingApprovalQuery->where(function ($q) use ($startDate, $endDate) {
                 $q->whereBetween('updated_at', [$startDate, $endDate])
@@ -199,9 +220,16 @@ class ManagerDashboardController extends Controller
                 $q->whereBetween('updated_at', [$startDate, $endDate])
                   ->orWhereBetween('deadline', [$startDate, $endDate]);
             });
+
+            $totalPlansUnderReview = (clone $plansAwaitingApprovalQuery)->count();
+            $totalPostsAwaitingManager = (clone $postsAwaitingManagerQuery)->count();
+            $totalQuickTasksPending = (clone $quickTasksAwaitingReviewQuery)->count();
+        } else {
+            $totalPlansUnderReview = $allPlansUnderReviewCount;
+            $totalPostsAwaitingManager = $allPostsAwaitingManagerCount;
+            $totalQuickTasksPending = $allQuickTasksPendingCount;
         }
 
-        $totalPlansUnderReview = (clone $plansAwaitingApprovalQuery)->count();
         $plansAwaitingApproval = $plansAwaitingApprovalQuery
             ->latest('updated_at')
             ->take(8)
@@ -220,7 +248,6 @@ class ManagerDashboardController extends Controller
                 ];
             });
 
-        $totalPostsAwaitingManager = (clone $postsAwaitingManagerQuery)->count();
         $postsAwaitingManager = $postsAwaitingManagerQuery
             ->latest('updated_at')
             ->take(8)
@@ -242,7 +269,6 @@ class ManagerDashboardController extends Controller
                 ];
             });
 
-        $totalQuickTasksPending = (clone $quickTasksAwaitingReviewQuery)->count();
         $quickTasksAwaitingReview = $quickTasksAwaitingReviewQuery
             ->latest('updated_at')
             ->take(8)
@@ -272,61 +298,58 @@ class ManagerDashboardController extends Controller
 
         $totalActionHubPending = $totalPlansUnderReview + $totalPostsAwaitingManager + $totalQuickTasksPending;
 
-        return response()->json([
-            'status' => 'success',
-            'data' => [
-                'time_horizon' => [
-                    'range' => $horizon['range'],
-                    'label' => $horizon['label'],
-                    'start_date' => $startDate ? $startDate->format('Y-m-d') : null,
-                    'end_date' => $endDate ? $endDate->format('Y-m-d') : null,
+        return [
+            'time_horizon' => [
+                'range' => $horizon['range'],
+                'label' => $horizon['label'],
+                'start_date' => $startDate ? $startDate->format('Y-m-d') : null,
+                'end_date' => $endDate ? $endDate->format('Y-m-d') : null,
+            ],
+            'overview' => [
+                'projects' => [
+                    'total' => (int) $projectStats->total,
+                    'active' => (int) $projectStats->active,
+                    'completed' => (int) $projectStats->completed,
+                    'stopped' => (int) $projectStats->stopped,
                 ],
-                'overview' => [
-                    'projects' => [
-                        'total' => (int) $projectStats->total,
-                        'active' => (int) $projectStats->active,
-                        'completed' => (int) $projectStats->completed,
-                        'stopped' => (int) $projectStats->stopped,
-                    ],
+            ],
+            'plan_stats' => [
+                'total' => (int) $planStats->total,
+                'pending' => (int) $planStats->pending,
+                'under_review' => (int) $planStats->under_review,
+                'reviewed' => (int) $planStats->reviewed,
+                'completed' => (int) $planStats->completed,
+                'rejected' => (int) $planStats->rejected,
+            ],
+            'global_stats' => [
+                'tasks' => [
+                    'total' => (int) $taskStats->total,
+                    'completed' => (int) $taskStats->completed,
+                    'overdue' => (int) $taskStats->overdue,
                 ],
-                'plan_stats' => [
-                    'total' => (int) $planStats->total,
-                    'pending' => (int) $planStats->pending,
-                    'under_review' => (int) $planStats->under_review,
-                    'reviewed' => (int) $planStats->reviewed,
-                    'completed' => (int) $planStats->completed,
-                    'rejected' => (int) $planStats->rejected,
-                ],
-                'global_stats' => [
-                    'tasks' => [
-                        'total' => (int) $taskStats->total,
-                        'completed' => (int) $taskStats->completed,
-                        'overdue' => (int) $taskStats->overdue,
-                    ],
-                    'posts' => [
-                        'total' => (int) $postStats->total,
-                        'completed' => (int) $postStats->completed,
-                        'overdue' => (int) $postStats->overdue,
-                        'funded' => (int) $postStats->funded,
-                        'unfunded' => (int) $postStats->unfunded,
-                        'rejected' => (int) $postStats->rejected,
-                    ]
-                ],
-                // ⭐ مركز قرارات واعتمادات المدير (Executive Action Hub)
-                'action_hub' => [
-                    'total_pending' => $totalActionHubPending,
-                    'total_all_time' => $totalAllTimePending,
-                    'counts' => [
-                        'plans' => $totalPlansUnderReview,
-                        'posts' => $totalPostsAwaitingManager,
-                        'quick_tasks' => $totalQuickTasksPending,
-                    ],
-                    'plans' => $plansAwaitingApproval,
-                    'posts' => $postsAwaitingManager,
-                    'quick_tasks' => $quickTasksAwaitingReview,
+                'posts' => [
+                    'total' => (int) $postStats->total,
+                    'completed' => (int) $postStats->completed,
+                    'overdue' => (int) $postStats->overdue,
+                    'funded' => (int) $postStats->funded,
+                    'unfunded' => (int) $postStats->unfunded,
+                    'rejected' => (int) $postStats->rejected,
                 ]
+            ],
+            // ⭐ مركز قرارات واعتمادات المدير (Executive Action Hub)
+            'action_hub' => [
+                'total_pending' => $totalActionHubPending,
+                'total_all_time' => $totalAllTimePending,
+                'counts' => [
+                    'plans' => $totalPlansUnderReview,
+                    'posts' => $totalPostsAwaitingManager,
+                    'quick_tasks' => $totalQuickTasksPending,
+                ],
+                'plans' => $plansAwaitingApproval,
+                'posts' => $postsAwaitingManager,
+                'quick_tasks' => $quickTasksAwaitingReview,
             ]
-        ]);
+        ];
     }
 
     /**
@@ -338,117 +361,20 @@ class ManagerDashboardController extends Controller
             return response()->json(['message' => 'غير مصرح'], 403);
         }
 
-        $now = Carbon::now();
         $horizon = $this->parseTimeHorizon($request);
-        $startDate = $horizon['start_date'];
-        $endDate = $horizon['end_date'];
-
-        // 1. استبعاد المديرين وجلب إحصائيات (المهام) بدقة
-        $userQuery = User::where('role', '!=', 'manager');
-
-        if ($startDate && $endDate) {
-            $userQuery->withCount([
-                'assignedTasks as total_tasks' => fn($q) => $q->whereProjectActive()->where(fn($sq) => $sq->whereBetween('due_date', [$startDate, $endDate])->orWhere(fn($ssq) => $ssq->whereNull('due_date')->whereBetween('created_at', [$startDate, $endDate]))),
-                'assignedTasks as completed_tasks' => fn($q) => $q->whereProjectActive()->where('status', 'completed')->where(fn($sq) => $sq->whereBetween('due_date', [$startDate, $endDate])->orWhere(fn($ssq) => $ssq->whereNull('due_date')->whereBetween('created_at', [$startDate, $endDate]))),
-                'assignedTasks as overdue_tasks' => fn($q) => $q->whereProjectActive()->where('status', '!=', 'completed')->whereNotNull('due_date')->where('due_date', '<', $now)->where('due_date', '>=', $startDate),
-                'assignedTasks as pending_tasks' => fn($q) => $q->whereProjectActive()->where('status', '!=', 'completed')->where(function($sq) use ($now, $startDate, $endDate) {
-                    $sq->where(fn($sub) => $sub->whereNull('due_date')->whereBetween('created_at', [$startDate, $endDate]))
-                       ->orWhere(fn($sub) => $sub->where('due_date', '>=', $now)->where('due_date', '<=', $endDate));
-                }),
-            ]);
-        } else {
-            $userQuery->withCount([
-                'assignedTasks as total_tasks' => fn($q) => $q->whereProjectActive(),
-                'assignedTasks as completed_tasks' => fn($q) => $q->whereProjectActive()->where('status', 'completed'),
-                'assignedTasks as overdue_tasks' => fn($q) => $q->whereProjectActive()->where('status', '!=', 'completed')->whereNotNull('due_date')->where('due_date', '<', $now),
-                'assignedTasks as pending_tasks' => fn($q) => $q->whereProjectActive()->where('status', '!=', 'completed')->where(function($sq) use ($now) {
-                    $sq->whereNull('due_date')->orWhere('due_date', '>=', $now);
-                }),
-            ]);
+        if ($request->boolean('refresh')) {
+            CatalogCache::bump(CatalogCache::DOMAIN_MANAGER_DASHBOARD);
         }
 
-        $users = $userQuery->get()->map(function ($user) use ($now, $startDate, $endDate) {
+        $todayKey = Carbon::today()->toDateString();
+        $sortedRows = CatalogCache::rememberVersioned(
+            CatalogCache::DOMAIN_MANAGER_DASHBOARD,
+            "leaderboard_{$horizon['range']}_{$todayKey}",
+            60,
+            fn (): array => $this->buildLeaderboardRows($horizon)
+        );
 
-            // 2. إحصائيات المنشورات كـ (منفذ / مصمم)
-            $execQuery = PlanPost::operationalActive()->where('designer_id', $user->id);
-            if ($startDate && $endDate) {
-                $execQuery->where(fn($q) => $q->whereBetween('target_date', [$startDate, $endDate])->orWhere(fn($sq) => $sq->whereNull('target_date')->whereBetween('deadline', [$startDate, $endDate])));
-            }
-            $execStats = $execQuery->selectRaw('
-                COUNT(*) as total,
-                SUM(CASE WHEN delivered_at IS NOT NULL THEN 1 ELSE 0 END) as completed,
-                SUM(CASE WHEN delivered_at IS NULL AND (deadline IS NULL OR deadline >= ?) THEN 1 ELSE 0 END) as pending,
-                SUM(CASE WHEN delivered_at IS NULL AND deadline IS NOT NULL AND deadline < ? THEN 1 ELSE 0 END) as overdue
-            ', [$now, $now])->first();
-
-            // 3. إحصائيات المنشورات كـ (مراجع)
-            $revQuery = PlanPost::operationalActive()->where(function($q) use ($user) {
-                $q->whereJsonContains('reviewer_ids', $user->id)
-                    ->orWhereJsonContains('reviewer_ids', (string)$user->id);
-            });
-            if ($startDate && $endDate) {
-                $revQuery->where(fn($q) => $q->whereBetween('target_date', [$startDate, $endDate])->orWhere(fn($sq) => $sq->whereNull('target_date')->whereBetween('deadline', [$startDate, $endDate])));
-            }
-            $revStats = $revQuery->selectRaw('
-                COUNT(*) as total,
-                SUM(CASE WHEN delivered_at IS NOT NULL THEN 1 ELSE 0 END) as completed,
-                SUM(CASE WHEN delivered_at IS NULL AND (deadline IS NULL OR deadline >= ?) THEN 1 ELSE 0 END) as pending,
-                SUM(CASE WHEN delivered_at IS NULL AND deadline IS NOT NULL AND deadline < ? THEN 1 ELSE 0 END) as overdue
-            ', [$now, $now])->first();
-
-            // 4. الحسابات الكلية (المعادلة الرياضية المتطابقة 100%)
-            $overall_total = $user->total_tasks + (int)$execStats->total + (int)$revStats->total;
-            $overall_completed = $user->completed_tasks + (int)$execStats->completed + (int)$revStats->completed;
-            $overall_pending = $user->pending_tasks + (int)$execStats->pending + (int)$revStats->pending;
-            $overall_overdue = $user->overdue_tasks + (int)$execStats->overdue + (int)$revStats->overdue;
-
-            // التقييم وحالة الموظف بناءً على إجمالي المتأخرات مقابل إجمالي العمل المطلوب
-            $overdueRate = $overall_total > 0 ? round(($overall_overdue / $overall_total) * 100) : 0;
-
-            $health_status = 'safe';
-            if ($overdueRate > 0 && $overdueRate <= 20) $health_status = 'warning';
-            if ($overdueRate > 20) $health_status = 'danger';
-
-            return [
-                'id' => $user->id,
-                'name' => $user->name,
-                'phone' => $user->phone,
-                'health_status' => $health_status,
-                'overdue_rate' => $overdueRate,
-
-                // تقسيم الأرقام ليسهل على الفرونت إند عرضها بهيكلية الشجرة (Tree Structure)
-                'metrics' => [
-                    'total' => [
-                        'overall' => $overall_total,
-                        'tasks' => $user->total_tasks,
-                        'exec_posts' => (int)$execStats->total,
-                        'rev_posts' => (int)$revStats->total,
-                    ],
-                    'pending' => [
-                        'overall' => $overall_pending,
-                        'tasks' => $user->pending_tasks,
-                        'exec_posts' => (int)$execStats->pending,
-                        'rev_posts' => (int)$revStats->pending,
-                    ],
-                    'completed' => [
-                        'overall' => $overall_completed,
-                        'tasks' => $user->completed_tasks,
-                        'exec_posts' => (int)$execStats->completed,
-                        'rev_posts' => (int)$revStats->completed,
-                    ],
-                    'overdue' => [
-                        'overall' => $overall_overdue,
-                        'tasks' => $user->overdue_tasks,
-                        'exec_posts' => (int)$execStats->overdue,
-                        'rev_posts' => (int)$revStats->overdue,
-                    ],
-                ]
-            ];
-        });
-
-        // 5. الترتيب والـ Pagination
-        $sorted = $users->sortByDesc('overdue_rate')->values();
-
+        $sorted = collect($sortedRows);
         $page = $request->get('page', 1);
         $perPage = 5;
         $paginated = new \Illuminate\Pagination\LengthAwarePaginator(
@@ -469,6 +395,165 @@ class ManagerDashboardController extends Controller
         ]);
     }
 
+    private function buildLeaderboardRows(array $horizon): array
+    {
+        $now = Carbon::now();
+        $startDate = $horizon['start_date'];
+        $endDate = $horizon['end_date'];
+
+        // 1. جلب الموظفين (بدون مديرين) بأقل أعمدة وتجميع المهام والمنشورات باستعلامات مجمّعة (بدون N+1)
+        $usersList = User::where('role', '!=', 'manager')->get(['id', 'name', 'phone']);
+        $userIds = $usersList->pluck('id')->all();
+
+        $taskStatsByUser = collect();
+        if (!empty($userIds)) {
+            $taskAggQuery = Task::whereProjectActive()->whereIn('assigned_to', $userIds);
+            if ($startDate && $endDate) {
+                $taskStatsByUser = $taskAggQuery->selectRaw('
+                    assigned_to,
+                    SUM(CASE WHEN (due_date BETWEEN ? AND ?) OR (due_date IS NULL AND created_at BETWEEN ? AND ?) THEN 1 ELSE 0 END) as total_tasks,
+                    SUM(CASE WHEN status = "completed" AND ((due_date BETWEEN ? AND ?) OR (due_date IS NULL AND created_at BETWEEN ? AND ?)) THEN 1 ELSE 0 END) as completed_tasks,
+                    SUM(CASE WHEN status != "completed" AND due_date IS NOT NULL AND due_date < ? AND due_date >= ? THEN 1 ELSE 0 END) as overdue_tasks,
+                    SUM(CASE WHEN status != "completed" AND ((due_date IS NULL AND created_at BETWEEN ? AND ?) OR (due_date >= ? AND due_date <= ?)) THEN 1 ELSE 0 END) as pending_tasks
+                ', [
+                    $startDate, $endDate, $startDate, $endDate,
+                    $startDate, $endDate, $startDate, $endDate,
+                    $now, $startDate,
+                    $startDate, $endDate, $now, $endDate,
+                ])->groupBy('assigned_to')->get()->keyBy('assigned_to');
+            } else {
+                $taskStatsByUser = $taskAggQuery->selectRaw('
+                    assigned_to,
+                    COUNT(*) as total_tasks,
+                    SUM(CASE WHEN status = "completed" THEN 1 ELSE 0 END) as completed_tasks,
+                    SUM(CASE WHEN status != "completed" AND due_date IS NOT NULL AND due_date < ? THEN 1 ELSE 0 END) as overdue_tasks,
+                    SUM(CASE WHEN status != "completed" AND (due_date IS NULL OR due_date >= ?) THEN 1 ELSE 0 END) as pending_tasks
+                ', [$now, $now])->groupBy('assigned_to')->get()->keyBy('assigned_to');
+            }
+        }
+
+        $execStatsByUser = collect();
+        if (!empty($userIds)) {
+            $execAggQuery = PlanPost::operationalActive()->whereIn('designer_id', $userIds);
+            if ($startDate && $endDate) {
+                $execAggQuery->where(fn($q) => $q->whereBetween('target_date', [$startDate, $endDate])->orWhere(fn($sq) => $sq->whereNull('target_date')->whereBetween('deadline', [$startDate, $endDate])));
+            }
+            $execStatsByUser = $execAggQuery->selectRaw('
+                designer_id,
+                COUNT(*) as total,
+                SUM(CASE WHEN delivered_at IS NOT NULL THEN 1 ELSE 0 END) as completed,
+                SUM(CASE WHEN delivered_at IS NULL AND (deadline IS NULL OR deadline >= ?) THEN 1 ELSE 0 END) as pending,
+                SUM(CASE WHEN delivered_at IS NULL AND deadline IS NOT NULL AND deadline < ? THEN 1 ELSE 0 END) as overdue
+            ', [$now, $now])->groupBy('designer_id')->get()->keyBy('designer_id');
+        }
+
+        $revStatsByUser = [];
+        if (!empty($userIds)) {
+            $userLookup = array_flip($userIds);
+            $revPostsQuery = PlanPost::operationalActive()->whereNotNull('reviewer_ids');
+            if ($startDate && $endDate) {
+                $revPostsQuery->where(fn($q) => $q->whereBetween('target_date', [$startDate, $endDate])->orWhere(fn($sq) => $sq->whereNull('target_date')->whereBetween('deadline', [$startDate, $endDate])));
+            }
+            $revPosts = $revPostsQuery->get(['id', 'reviewer_ids', 'delivered_at', 'deadline']);
+            foreach ($revPosts as $post) {
+                $rIds = is_array($post->reviewer_ids) ? $post->reviewer_ids : [];
+                if (empty($rIds)) {
+                    continue;
+                }
+                $isCompleted = !is_null($post->delivered_at);
+                $isOverdue = !$isCompleted && $post->deadline && Carbon::parse($post->deadline)->lt($now);
+                $isPending = !$isCompleted && !$isOverdue;
+
+                foreach (array_unique(array_map('intval', $rIds)) as $rid) {
+                    if (!isset($userLookup[$rid])) {
+                        continue;
+                    }
+                    if (!isset($revStatsByUser[$rid])) {
+                        $revStatsByUser[$rid] = ['total' => 0, 'completed' => 0, 'pending' => 0, 'overdue' => 0];
+                    }
+                    $revStatsByUser[$rid]['total']++;
+                    if ($isCompleted) {
+                        $revStatsByUser[$rid]['completed']++;
+                    } elseif ($isOverdue) {
+                        $revStatsByUser[$rid]['overdue']++;
+                    } elseif ($isPending) {
+                        $revStatsByUser[$rid]['pending']++;
+                    }
+                }
+            }
+        }
+
+        $users = $usersList->map(function ($user) use ($taskStatsByUser, $execStatsByUser, $revStatsByUser) {
+            $tStat = $taskStatsByUser->get($user->id);
+            $eStat = $execStatsByUser->get($user->id);
+            $rStat = $revStatsByUser[$user->id] ?? ['total' => 0, 'completed' => 0, 'pending' => 0, 'overdue' => 0];
+
+            $totalTasks = (int) ($tStat->total_tasks ?? 0);
+            $completedTasks = (int) ($tStat->completed_tasks ?? 0);
+            $pendingTasks = (int) ($tStat->pending_tasks ?? 0);
+            $overdueTasks = (int) ($tStat->overdue_tasks ?? 0);
+
+            $execTotal = (int) ($eStat->total ?? 0);
+            $execCompleted = (int) ($eStat->completed ?? 0);
+            $execPending = (int) ($eStat->pending ?? 0);
+            $execOverdue = (int) ($eStat->overdue ?? 0);
+
+            $revTotal = (int) $rStat['total'];
+            $revCompleted = (int) $rStat['completed'];
+            $revPending = (int) $rStat['pending'];
+            $revOverdue = (int) $rStat['overdue'];
+
+            $overall_total = $totalTasks + $execTotal + $revTotal;
+            $overall_completed = $completedTasks + $execCompleted + $revCompleted;
+            $overall_pending = $pendingTasks + $execPending + $revPending;
+            $overall_overdue = $overdueTasks + $execOverdue + $revOverdue;
+
+            $overdueRate = $overall_total > 0 ? round(($overall_overdue / $overall_total) * 100) : 0;
+
+            $health_status = 'safe';
+            if ($overdueRate > 0 && $overdueRate <= 20) $health_status = 'warning';
+            if ($overdueRate > 20) $health_status = 'danger';
+
+            return [
+                'id' => $user->id,
+                'name' => $user->name,
+                'phone' => $user->phone,
+                'health_status' => $health_status,
+                'overdue_rate' => $overdueRate,
+
+                'metrics' => [
+                    'total' => [
+                        'overall' => $overall_total,
+                        'tasks' => $totalTasks,
+                        'exec_posts' => $execTotal,
+                        'rev_posts' => $revTotal,
+                    ],
+                    'pending' => [
+                        'overall' => $overall_pending,
+                        'tasks' => $pendingTasks,
+                        'exec_posts' => $execPending,
+                        'rev_posts' => $revPending,
+                    ],
+                    'completed' => [
+                        'overall' => $overall_completed,
+                        'tasks' => $completedTasks,
+                        'exec_posts' => $execCompleted,
+                        'rev_posts' => $revCompleted,
+                    ],
+                    'overdue' => [
+                        'overall' => $overall_overdue,
+                        'tasks' => $overdueTasks,
+                        'exec_posts' => $execOverdue,
+                        'rev_posts' => $revOverdue,
+                    ],
+                ]
+            ];
+        });
+
+        // 5. الترتيب
+        return $users->sortByDesc('overdue_rate')->values()->all();
+    }
+
     /**
      * جلب العناصر التفصيلية للكروت الإحصائية الذكية في الدرج الجانبي (Offcanvas Drilldown Drawer)
      */
@@ -479,12 +564,14 @@ class ManagerDashboardController extends Controller
         }
 
         $type = $request->input('type', 'overdue_tasks');
+        $limit = min(200, max(10, (int) $request->input('limit', 100)));
         $horizon = $this->parseTimeHorizon($request);
         $startDate = $horizon['start_date'];
         $endDate = $horizon['end_date'];
         $now = Carbon::now();
 
         $items = collect();
+        $totalCount = 0;
         $title = '';
         $icon = '';
 
@@ -508,7 +595,8 @@ class ManagerDashboardController extends Controller
                 });
             }
 
-            $tasks = $taskQuery->orderBy('due_date', 'asc')->get();
+            $totalCount = (clone $taskQuery)->count();
+            $tasks = $taskQuery->orderBy('due_date', 'asc')->take($limit)->get();
 
             $items = $tasks->map(function($task) use ($now) {
                 $dueDate = $task->due_date ? Carbon::parse($task->due_date) : null;
@@ -553,7 +641,8 @@ class ManagerDashboardController extends Controller
                 });
             }
 
-            $posts = $postQuery->orderBy('deadline', 'asc')->get();
+            $totalCount = (clone $postQuery)->count();
+            $posts = $postQuery->orderBy('deadline', 'asc')->take($limit)->get();
 
             $items = $posts->map(function($post) use ($now) {
                 $deadline = $post->deadline ? Carbon::parse($post->deadline) : null;
@@ -599,7 +688,8 @@ class ManagerDashboardController extends Controller
                 });
             }
 
-            $posts = $postQuery->orderBy('updated_at', 'desc')->get();
+            $totalCount = (clone $postQuery)->count();
+            $posts = $postQuery->orderBy('updated_at', 'desc')->take($limit)->get();
 
             $items = $posts->map(function($post) {
                 $displayTitle = $post->objective ?: ($post->detailed_idea ?: ($post->caption ?: "منشور رقم #{$post->id}"));
@@ -639,6 +729,7 @@ class ManagerDashboardController extends Controller
             'title' => $title,
             'icon' => $icon,
             'count' => $items->count(),
+            'total_count' => $totalCount,
             'data' => $items->values(),
             'time_horizon' => [
                 'range' => $horizon['range'],

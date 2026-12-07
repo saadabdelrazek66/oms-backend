@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Traits\Archivable;
+use App\Services\CatalogCache;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
@@ -38,6 +39,16 @@ class PlanPost extends Model
         'finance_cost' => 'decimal:2',
         'finance_days' => 'integer',
     ];
+
+    protected static function booted(): void
+    {
+        $invalidate = static function (): void {
+            CatalogCache::bump(CatalogCache::DOMAIN_CONTENT_PLANS_OPTIONS);
+            CatalogCache::bump(CatalogCache::DOMAIN_MANAGER_DASHBOARD);
+        };
+        static::saved($invalidate);
+        static::deleted($invalidate);
+    }
 
     public function getActivitylogOptions(): LogOptions
     {

@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\PlanItemCategory;
 use App\Models\PlanItemEstimate;
+use App\Services\CatalogCache;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -139,10 +140,17 @@ class PlanItemEstimateController extends Controller
      */
     public function options()
     {
-        $categories = PlanItemCategory::with(['items:id,category_id,name,estimated_hours,unit'])->select('id', 'name')
-            ->orderBy('sort_order')
-            ->orderBy('id')
-            ->get();
+        $categories = CatalogCache::rememberVersioned(
+            CatalogCache::DOMAIN_PLAN_CATEGORIES_OPTIONS,
+            'all',
+            600,
+            fn () => PlanItemCategory::with(['items:id,category_id,name,estimated_hours,unit'])
+                ->select('id', 'name')
+                ->orderBy('sort_order')
+                ->orderBy('id')
+                ->get()
+                ->toArray()
+        );
 
         return response()->json([
             'status' => 'success',

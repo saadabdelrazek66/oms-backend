@@ -8,6 +8,7 @@ use Spatie\Activitylog\Traits\LogsActivity;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use App\Enums\DriveLinkType;
+use App\Services\CatalogCache;
 
 class Client extends Model
 {
@@ -62,6 +63,14 @@ class Client extends Model
             ->logFillable()->logOnlyDirty()->dontSubmitEmptyLogs()
             ->useLogName('Client')
             ->setDescriptionForEvent(fn(string $eventName) => "قام المستخدم بـ {$eventName} بيانات العميل");
+    }
+
+    protected static function booted(): void
+    {
+        $invalidate = static fn () => CatalogCache::bump(CatalogCache::DOMAIN_CLIENTS_OPTIONS);
+        static::saved($invalidate);
+        static::deleted($invalidate);
+        static::restored($invalidate);
     }
 
     // علاقة العميل بجهات الاتصال (One-to-Many)

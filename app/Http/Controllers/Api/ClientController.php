@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Client;
+use App\Services\CatalogCache;
 use App\Services\ClientService;
 use Illuminate\Http\Request;
 use App\Http\Requests\ClientRequest;
@@ -18,17 +19,24 @@ class ClientController extends Controller
      */
     public function options(Request $request)
     {
+        $withGroupLinks = $request->boolean('with_group_links');
         $columns = ['id', 'name'];
-        if ($request->boolean('with_group_links')) {
+        if ($withGroupLinks) {
             $columns[] = 'group_links';
         }
 
-        $clients = Client::query()
-            ->select($columns)
-            ->orderBy('name')
-            ->get()
-            ->each
-            ->makeHidden('logo_url');
+        $clients = CatalogCache::rememberVersioned(
+            CatalogCache::DOMAIN_CLIENTS_OPTIONS,
+            'gl' . ($withGroupLinks ? 1 : 0),
+            600,
+            fn () => Client::query()
+                ->select($columns)
+                ->orderBy('name')
+                ->get()
+                ->each
+                ->makeHidden('logo_url')
+                ->toArray()
+        );
 
         return response()->json([
             'status' => 'success',
