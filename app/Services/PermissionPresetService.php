@@ -24,7 +24,7 @@ class PermissionPresetService
                     'tasks.view', 'tasks.create', 'tasks.edit', 'tasks.assign', 'tasks.approve', 'tasks.reject',
                     'quick_tasks.view', 'quick_tasks.create', 'quick_tasks.edit', 'quick_tasks.review',
                     'workload.view',
-                    'leaves.view_own', 'leaves.apply', 'attendance.clock', 'attendance.view_own',
+                    'leaves.view_own', 'leaves.apply', 'attendance.clock', 'attendance.view_own', 'performance.view_own',
                     'archive.view',
                     'users.view',
                     'departments.view',
@@ -39,7 +39,7 @@ class PermissionPresetService
                     'tasks.view',
                     'quick_tasks.view', 'quick_tasks.create',
                     'workload.view',
-                    'leaves.view_own', 'leaves.apply', 'attendance.clock', 'attendance.view_own',
+                    'leaves.view_own', 'leaves.apply', 'attendance.clock', 'attendance.view_own', 'performance.view_own',
                 ],
             ],
             'video_editor' => [
@@ -51,7 +51,7 @@ class PermissionPresetService
                     'tasks.view',
                     'quick_tasks.view', 'quick_tasks.create',
                     'workload.view',
-                    'leaves.view_own', 'leaves.apply', 'attendance.clock', 'attendance.view_own',
+                    'leaves.view_own', 'leaves.apply', 'attendance.clock', 'attendance.view_own', 'performance.view_own',
                 ],
             ],
             'content_writer' => [
@@ -64,7 +64,7 @@ class PermissionPresetService
                     'tasks.view',
                     'quick_tasks.view', 'quick_tasks.create',
                     'workload.view',
-                    'leaves.view_own', 'leaves.apply', 'attendance.clock', 'attendance.view_own',
+                    'leaves.view_own', 'leaves.apply', 'attendance.clock', 'attendance.view_own', 'performance.view_own',
                 ],
             ],
             'media_buyer' => [
@@ -76,7 +76,7 @@ class PermissionPresetService
                     'projects.view',
                     'tasks.view',
                     'workload.view',
-                    'leaves.view_own', 'leaves.apply', 'attendance.clock', 'attendance.view_own',
+                    'leaves.view_own', 'leaves.apply', 'attendance.clock', 'attendance.view_own', 'performance.view_own',
                 ],
             ],
             'team_leader' => [
@@ -90,7 +90,7 @@ class PermissionPresetService
                     'tasks.view', 'tasks.create', 'tasks.edit', 'tasks.assign', 'tasks.approve', 'tasks.reject',
                     'quick_tasks.view', 'quick_tasks.create', 'quick_tasks.edit', 'quick_tasks.review',
                     'workload.view', 'workload.manage',
-                    'leaves.view_own', 'leaves.apply', 'attendance.clock', 'attendance.view_own', 'leaves.view_team', 'leaves.approve', 'attendance.view_team',
+                    'leaves.view_own', 'leaves.apply', 'attendance.clock', 'attendance.view_own', 'leaves.view_team', 'leaves.approve', 'attendance.view_team', 'performance.view_own', 'performance.view_team',
                     'subscriptions.view',
                     'archive.view',
                     'users.view',
@@ -108,7 +108,7 @@ class PermissionPresetService
                     'tasks.view', 'tasks.create', 'tasks.edit', 'tasks.assign', 'tasks.approve', 'tasks.reject',
                     'quick_tasks.view', 'quick_tasks.create', 'quick_tasks.edit', 'quick_tasks.review',
                     'workload.view', 'workload.manage',
-                    'leaves.view_own', 'leaves.apply', 'attendance.clock', 'attendance.view_own', 'leaves.view_team', 'leaves.approve', 'attendance.view_team',
+                    'leaves.view_own', 'leaves.apply', 'attendance.clock', 'attendance.view_own', 'leaves.view_team', 'leaves.approve', 'attendance.view_team', 'performance.view_own', 'performance.view_team',
                     'subscriptions.view',
                     'archive.view',
                     'pricing.view', 'quotations.view', 'quotations.export',
@@ -152,7 +152,7 @@ class PermissionPresetService
             'tasks.view',
             'quick_tasks.view', 'quick_tasks.create',
             'workload.view',
-            'leaves.view_own', 'leaves.apply', 'attendance.clock', 'attendance.view_own',
+            'leaves.view_own', 'leaves.apply', 'attendance.clock', 'attendance.view_own', 'performance.view_own',
         ];
     }
 }

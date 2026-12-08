@@ -24,3 +24,13 @@ Schedule::command('attendance:sweep')
     ->dailyAt('01:15')
     ->timezone((string) config('subscriptions.scheduler.timezone', 'Africa/Cairo'))
     ->withoutOverlapping();
+
+Schedule::command('performance:sweep-overdue')
+    ->dailyAt('02:00')
+    ->timezone((string) config('subscriptions.scheduler.timezone', 'Africa/Cairo'))
+    ->withoutOverlapping();
+
+Schedule::command('performance:snapshot-month --lock')
+    ->monthlyOn(1, '03:00')
+    ->timezone((string) config('subscriptions.scheduler.timezone', 'Africa/Cairo'))
+    ->withoutOverlapping();

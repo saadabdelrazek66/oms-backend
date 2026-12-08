@@ -15,13 +15,14 @@ class QuickTask extends Model
 
     protected $fillable = [
         'created_by', 'assigned_to', 'title', 'description',
-        'voice_record_path', 'attachment_path', 'deadline', 'status',
+        'voice_record_path', 'attachment_path', 'deadline', 'completed_at', 'status',
         'estimated_hours', 'is_urgent', 'is_displaced', 'original_deadline', 'displaced_reason',
         'task_cost', 'settlement_status', 'settled_at', 'financial_transaction_id',
     ];
 
     protected $casts = [
         'deadline' => 'datetime',
+        'completed_at' => 'datetime',
         'original_deadline' => 'datetime',
         'estimated_hours' => 'float',
         'is_urgent' => 'boolean',

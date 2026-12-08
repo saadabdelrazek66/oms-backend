@@ -21,6 +21,7 @@ class Task extends Model
         'status',
         'priority',
         'due_date',
+        'completed_at',
         'is_urgent',
         'is_displaced',
         'original_due_date',
@@ -34,6 +35,7 @@ class Task extends Model
 
     protected $casts = [
         'due_date' => 'datetime',
+        'completed_at' => 'datetime',
         'original_due_date' => 'datetime',
         'is_urgent' => 'boolean',
         'is_displaced' => 'boolean',

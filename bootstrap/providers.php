@@ -10,4 +10,5 @@ return [
     App\Modules\Pricing\Providers\PricingServiceProvider::class,
     App\Modules\Leaves\Providers\LeavesServiceProvider::class,
     App\Modules\Attendance\Providers\AttendanceServiceProvider::class,
+    App\Modules\Performance\Providers\PerformanceServiceProvider::class,
 ];

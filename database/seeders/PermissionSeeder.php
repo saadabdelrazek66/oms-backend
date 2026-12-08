@@ -519,5 +519,6 @@ class PermissionSeeder extends Seeder
         $this->call(\App\Modules\Pricing\Database\Seeders\PricingPermissionSeeder::class);
         $this->call(\App\Modules\Leaves\Database\Seeders\LeavePermissionSeeder::class);
         $this->call(\App\Modules\Attendance\Database\Seeders\AttendancePermissionSeeder::class);
+        $this->call(\App\Modules\Performance\Database\Seeders\PerformancePermissionSeeder::class);
     }
 }

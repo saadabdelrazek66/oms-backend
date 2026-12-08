@@ -30,6 +30,7 @@ class UserController extends Controller
             ($currentUser->isManager() || $currentUser->hasAnyPermission(['clients.create', 'clients.edit', 'clients.view', 'users.view']));
 
         $withDepartments = $request->boolean('with_departments');
+        $excludeManagers = $request->boolean('exclude_managers');
 
         if ($withSalary) {
             $columns = array_merge($columns, ['email', 'salary']);
@@ -40,14 +41,21 @@ class UserController extends Controller
         }
 
         $columns = array_values(array_unique($columns));
-        $variant = 's' . ($withSalary ? 1 : 0) . '_c' . ($withCommission ? 1 : 0) . '_d' . ($withDepartments ? 1 : 0);
+        $variant = 's' . ($withSalary ? 1 : 0)
+            . '_c' . ($withCommission ? 1 : 0)
+            . '_d' . ($withDepartments ? 1 : 0)
+            . '_em' . ($excludeManagers ? 1 : 0);
 
         $users = CatalogCache::rememberVersioned(
             CatalogCache::DOMAIN_USERS_OPTIONS,
             $variant,
             600,
-            function () use ($columns, $withDepartments) {
+            function () use ($columns, $withDepartments, $excludeManagers) {
                 $query = User::query()->select($columns);
+
+                if ($excludeManagers) {
+                    $query->where('role', '!=', 'manager');
+                }
 
                 if ($withDepartments) {
                     $query->with('departments:id,name');

@@ -330,4 +330,9 @@ class User extends Authenticatable
     {
         return $this->hasMany(\App\Modules\Attendance\Models\AttendanceRecord::class);
     }
+
+    public function performancePointEntries()
+    {
+        return $this->hasMany(\App\Modules\Performance\Models\PerformancePointEntry::class);
+    }
 }
