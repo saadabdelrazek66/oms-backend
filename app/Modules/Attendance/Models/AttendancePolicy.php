@@ -67,22 +67,25 @@ class AttendancePolicy extends Model
      * Retrieve the singleton attendance policy row, creating it with defaults if missing.
      */
     public static function current(): self
-    {
-        return CatalogCache::rememberVersioned(
-            CatalogCache::DOMAIN_ATTENDANCE_POLICY,
-            'current',
-            600,
-            function (): self {
-                $policy = self::query()->orderBy('id')->first();
-                if ($policy) {
-                    return $policy;
-                }
+{
+    $attributes = CatalogCache::rememberVersioned(
+        CatalogCache::DOMAIN_ATTENDANCE_POLICY,
+        'current_attrs',
+        600,
+        function (): array {
+            $policy = self::query()->orderBy('id')->first();
 
-                return self::query()->create(array_merge(
+            if (! $policy) {
+                $policy = self::query()->create(array_merge(
                     ['allowed_office_ips' => []],
                     config('attendance.defaults', [])
                 ));
             }
-        );
-    }
+
+            return $policy->getAttributes();
+        }
+    );
+
+    return (new self())->newFromBuilder($attributes);
+}
 }
