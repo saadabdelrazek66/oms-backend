@@ -19,6 +19,9 @@ return [
         'remote_presence_checks_count' => 2,
         'presence_check_timeout_minutes' => 10,
         'auto_close_incomplete_after_hours' => 14,
+        'monthly_forgot_checkout_allowance' => 2,
+        'checkout_reminder_enabled' => true,
+        'checkout_reminder_delay_minutes' => 20,
     ],
 
     'validation' => [
@@ -28,5 +31,8 @@ return [
         'max_presence_checks_per_day' => 6,
         'min_presence_timeout_minutes' => 2,
         'max_presence_timeout_minutes' => 60,
+        'max_forgot_checkout_allowance' => 10,
+        'min_checkout_reminder_delay_minutes' => 5,
+        'max_checkout_reminder_delay_minutes' => 180,
     ],
 ];

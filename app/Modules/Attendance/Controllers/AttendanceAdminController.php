@@ -7,7 +7,9 @@ use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Modules\Attendance\Enums\AttendanceStatus;
 use App\Modules\Attendance\Enums\DeviceStatus;
+use App\Modules\Attendance\Enums\FraudFlagType;
 use App\Modules\Attendance\Enums\PresenceCheckStatus;
+use App\Modules\Attendance\Enums\RegularizationStatus;
 use App\Modules\Attendance\Models\AttendanceDevice;
 use App\Modules\Attendance\Models\AttendanceFraudFlag;
 use App\Modules\Attendance\Models\AttendancePolicy;
@@ -15,6 +17,8 @@ use App\Modules\Attendance\Models\AttendanceRecord;
 use App\Modules\Attendance\Requests\ResolveAttendanceRecordRequest;
 use App\Modules\Attendance\Requests\UpdateAttendancePolicyRequest;
 use App\Modules\Attendance\Services\AttendanceAntiFraudService;
+use App\Modules\Attendance\Services\AttendanceCheckoutEvidenceService;
+use App\Modules\Attendance\Services\AttendanceClockService;
 use App\Modules\Attendance\Services\AttendanceDeviceService;
 use App\Modules\Attendance\Services\AttendancePolicyService;
 use App\Modules\Attendance\Services\AttendancePresenceService;
@@ -22,10 +26,12 @@ use App\Modules\Attendance\Services\AttendanceReportingService;
 use App\Modules\Leaves\Enums\LeaveRequestStatus;
 use App\Modules\Leaves\Models\LeaveRequest;
 use App\Modules\Leaves\Services\LeaveCalculatorService;
+use App\Modules\Notifications\Notifications\SystemNotification;
 use App\Traits\ApiResponseTrait;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
 
 class AttendanceAdminController extends Controller
@@ -38,6 +44,8 @@ class AttendanceAdminController extends Controller
         protected AttendancePolicyService $policyService,
         protected AttendancePresenceService $presenceService,
         protected AttendanceReportingService $reportingService,
+        protected AttendanceClockService $clockService,
+        protected AttendanceCheckoutEvidenceService $evidenceService,
         protected LeaveCalculatorService $leaveCalculatorService
     ) {}
 
@@ -59,6 +67,7 @@ class AttendanceAdminController extends Controller
         $holidayName = $holidays[$workDate] ?? null;
 
         $usersQuery = User::query()
+            ->unarchived()
             ->with('departments:id,name,weekend_days')
             ->select(['id', 'name', 'job_title', 'role', 'work_type', 'work_start_time', 'work_end_time', 'daily_work_hours', 'working_days']);
 
@@ -108,7 +117,8 @@ class AttendanceAdminController extends Controller
                     ->select(['id', 'attendance_record_id', 'started_at', 'ended_at', 'notes']),
             ])
             ->withCount([
-                'fraudFlags as unresolved_flags_count' => fn ($q) => $q->where('is_resolved', false),
+                'fraudFlags as unresolved_flags_count' => fn ($q) => $q->where('is_resolved', false)
+                    ->where('flag_type', '!=', FraudFlagType::IDLE_TIMEOUT->value),
             ])
             ->get()
             ->keyBy('user_id');
@@ -219,7 +229,7 @@ class AttendanceAdminController extends Controller
                     'late_minutes' => $record->late_minutes,
                     'active_minutes' => $record->active_minutes,
                     'break_minutes' => $record->break_minutes,
-                    'idle_minutes' => $record->idle_minutes,
+                    'idle_minutes' => 0,
                     'worked_minutes' => $record->worked_minutes,
                     'verification_score' => $record->verification_score,
                     'status' => $record->status instanceof \BackedEnum ? $record->status->value : $record->status,
@@ -296,23 +306,35 @@ class AttendanceAdminController extends Controller
 
         if ($request->boolean('only_incomplete')) {
             $today = now()->toDateString();
-            $query->where(function ($q) use ($today) {
-                $q->where('status', AttendanceStatus::INCOMPLETE->value)
-                    ->orWhere(function ($sub) use ($today) {
-                        $sub->whereNotNull('check_in_at')
-                            ->whereNull('check_out_at')
-                            ->whereDate('work_date', '<', $today)
-                            ->whereNull('resolved_at');
-                    });
-            });
+            $query->with(['breaks', 'presenceChecks'])
+                ->where(function ($q) use ($today) {
+                    $q->where('status', AttendanceStatus::INCOMPLETE->value)
+                        ->orWhere(function ($sub) use ($today) {
+                            $sub->whereNotNull('check_in_at')
+                                ->whereNull('check_out_at')
+                                ->whereDate('work_date', '<', $today)
+                                ->whereNull('resolved_at');
+                        })
+                        ->orWhere('regularization_status', RegularizationStatus::PENDING->value);
+                });
         }
 
         $paginator = $query->orderByDesc('work_date')
             ->orderByDesc('id')
             ->paginate((int) ($validated['per_page'] ?? 25));
 
+        $items = $paginator->items();
+        if ($request->boolean('only_incomplete')) {
+            $items = collect($items)->map(function (AttendanceRecord $rec) {
+                $evidence = $this->evidenceService->buildEvidenceSummary($rec);
+                unset($evidence['suggested_carbon']);
+                $rec->setAttribute('checkout_evidence', $evidence);
+                return $rec;
+            })->values()->all();
+        }
+
         return $this->successResponse([
-            'data' => $paginator->items(),
+            'data' => $items,
             'current_page' => $paginator->currentPage(),
             'last_page' => $paginator->lastPage(),
             'per_page' => $paginator->perPage(),
@@ -330,17 +352,22 @@ class AttendanceAdminController extends Controller
 
         $unresolvedFlagsCount = AttendanceFraudFlag::query()
             ->where('is_resolved', false)
+            ->where('flag_type', '!=', FraudFlagType::IDLE_TIMEOUT->value)
             ->count();
 
         $incompleteRecordsCount = AttendanceRecord::query()
-            ->whereNull('resolved_at')
             ->where(function ($q) use ($today) {
-                $q->where('status', AttendanceStatus::INCOMPLETE->value)
-                    ->orWhere(function ($sub) use ($today) {
-                        $sub->whereNotNull('check_in_at')
-                            ->whereNull('check_out_at')
-                            ->whereDate('work_date', '<', $today);
-                    });
+                $q->where(function ($unres) use ($today) {
+                    $unres->whereNull('resolved_at')
+                        ->where(function ($inner) use ($today) {
+                            $inner->where('status', AttendanceStatus::INCOMPLETE->value)
+                                ->orWhere(function ($sub) use ($today) {
+                                    $sub->whereNotNull('check_in_at')
+                                        ->whereNull('check_out_at')
+                                        ->whereDate('work_date', '<', $today);
+                                });
+                        });
+                })->orWhere('regularization_status', RegularizationStatus::PENDING->value);
             })
             ->count();
 
@@ -423,6 +450,8 @@ class AttendanceAdminController extends Controller
 
         if (!empty($validated['flag_type'])) {
             $query->where('flag_type', $validated['flag_type']);
+        } else {
+            $query->where('flag_type', '!=', FraudFlagType::IDLE_TIMEOUT->value);
         }
 
         if (!empty($validated['severity'])) {
@@ -468,8 +497,10 @@ class AttendanceAdminController extends Controller
     {
         $validated = $request->validated();
 
-        $record = AttendanceRecord::with('breaks')->findOrFail($id);
+        $record = AttendanceRecord::with(['breaks', 'user'])->findOrFail($id);
+        $resType = (string) $validated['resolution_type'];
 
+        $targetStatus = $record->status;
         if (!empty($validated['status'])) {
             $newStatus = AttendanceStatus::tryFrom($validated['status']);
             if (!$newStatus) {
@@ -477,9 +508,11 @@ class AttendanceAdminController extends Controller
                     'status' => ['حالة الحضور المحددة غير صالحة.'],
                 ]);
             }
-            $record->status = $newStatus;
+            $targetStatus = $newStatus;
+        } elseif ($resType === 'excused_half_day') {
+            $targetStatus = AttendanceStatus::HALF_DAY_LEAVE;
         } elseif ($record->status === AttendanceStatus::INCOMPLETE) {
-            $record->status = (int) $record->late_minutes > 0
+            $targetStatus = (int) $record->late_minutes > 0
                 ? AttendanceStatus::LATE
                 : AttendanceStatus::PRESENT;
         }
@@ -492,29 +525,46 @@ class AttendanceAdminController extends Controller
                 ]);
             }
 
-            foreach ($record->breaks()->whereNull('ended_at')->get() as $openBreak) {
-                $mins = max(0, (int) $openBreak->started_at->diffInMinutes($checkOutAt));
-                $openBreak->forceFill([
-                    'ended_at' => $checkOutAt,
-                    'duration_minutes' => $mins,
-                ])->save();
+            $record = $this->clockService->finalizeCheckout($record, $checkOutAt, null, false);
+        } elseif ($resType === 'excused_half_day' && $record->check_in_at && (int) $record->worked_minutes === 0 && $record->user) {
+            $record->worked_minutes = (int) round(($record->user->getDailyCapacity() / 2.0) * 60);
+        } elseif ($resType === 'forgot_checkout_penalty' && !$record->check_out_at && empty($validated['status'])) {
+            $evidence = $this->evidenceService->buildEvidenceSummary($record);
+            if (!empty($evidence['suggested_carbon']) && $record->check_in_at && $evidence['suggested_carbon']->gt($record->check_in_at)) {
+                $record = $this->clockService->finalizeCheckout($record, $evidence['suggested_carbon'], null, false);
             }
-
-            $totalBreakMinutes = (int) $record->breaks()->sum('duration_minutes');
-            $grossMinutes = $record->check_in_at
-                ? max(0, (int) $record->check_in_at->diffInMinutes($checkOutAt))
-                : 0;
-
-            $record->check_out_at = $checkOutAt;
-            $record->break_minutes = $totalBreakMinutes;
-            $record->worked_minutes = max(0, $grossMinutes - $totalBreakMinutes);
         }
 
-        $record->resolution_type = $validated['resolution_type'];
+        $record->status = $targetStatus;
+
+        if ($record->regularization_status === RegularizationStatus::PENDING) {
+            $record->regularization_status = ($targetStatus === AttendanceStatus::ABSENT)
+                ? RegularizationStatus::REJECTED
+                : RegularizationStatus::APPROVED;
+        }
+
+        $record->resolution_type = $resType;
         $record->resolution_notes = $validated['resolution_notes'] ?? null;
         $record->resolved_by = $request->user()->id;
         $record->resolved_at = now();
         $record->save();
+
+        try {
+            if ($record->user) {
+                $dateStr = $record->work_date ? $record->work_date->toDateString() : '';
+                $statusLabel = $targetStatus instanceof AttendanceStatus ? $targetStatus->labelAr() : (string) $targetStatus;
+                $record->user->notify(new SystemNotification([
+                    'title' => 'تمت مراجعة وتسوية سجل الحضور',
+                    'body' => "قامت الإدارة بتسوية سجل يوم {$dateStr} ({$statusLabel}).",
+                    'url' => '/attendance?tab=my',
+                    'icon' => 'clock',
+                    'type' => 'attendance_record_resolved',
+                    'attendance_record_id' => $record->id,
+                ]));
+            }
+        } catch (\Throwable $e) {
+            Log::warning('Failed to notify employee of resolved attendance record: ' . $e->getMessage());
+        }
 
         return $this->successResponse([
             'record' => $record->fresh(['user:id,name', 'device', 'fraudFlags', 'resolvedBy:id,name']),

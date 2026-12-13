@@ -10,17 +10,21 @@ use App\Modules\Attendance\Models\AttendanceRecord;
 use App\Modules\Leaves\Enums\LeaveRequestStatus;
 use App\Modules\Leaves\Models\LeaveRequest;
 use App\Modules\Leaves\Services\LeaveCalculatorService;
+use App\Modules\Notifications\Notifications\SystemNotification;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\Log;
 
 class AttendanceMaintenanceService
 {
     public function __construct(
         protected AttendancePresenceService $presenceService,
+        protected AttendanceCheckoutEvidenceService $evidenceService,
         protected LeaveCalculatorService $leaveCalculatorService
     ) {}
 
     /**
-     * Mark open shifts older than policy auto_close_incomplete_after_hours as INCOMPLETE.
+     * Mark overdue unclosed shifts as INCOMPLETE, close runaway open breaks,
+     * and stamp verified work evidence & auto_closed_at for fair manager review.
      *
      * @return array{closed_count: int, record_ids: array<int, int>}
      */
@@ -30,21 +34,54 @@ class AttendanceMaintenanceService
         $policy = AttendancePolicy::current();
         $thresholdHours = max(6, (int) $policy->auto_close_incomplete_after_hours);
         $cutoff = $now->copy()->subHours($thresholdHours);
+        $todayStart = $now->copy()->startOfDay();
 
-        $staleRecords = AttendanceRecord::query()
+        $openRecords = AttendanceRecord::query()
+            ->with(['user', 'breaks', 'presenceChecks'])
             ->whereNotNull('check_in_at')
             ->whereNull('check_out_at')
-            ->where('check_in_at', '<=', $cutoff)
             ->where('status', '!=', AttendanceStatus::INCOMPLETE->value)
             ->get();
 
         $recordIds = [];
-        foreach ($staleRecords as $record) {
+        foreach ($openRecords as $record) {
+            $expectedEnd = $this->evidenceService->computeExpectedShiftEndAt($record);
+            $exceededThreshold = $record->check_in_at->lte($cutoff);
+            $passedPreviousDayBuffer = $record->work_date
+                && $record->work_date->lt($todayStart)
+                && $expectedEnd !== null
+                && $now->gte($expectedEnd->copy()->addHours(6));
+
+            if (!$exceededThreshold && !$passedPreviousDayBuffer) {
+                continue;
+            }
+
             $this->presenceService->expireOverdueChecksForRecord($record, $now);
+
+            $lastVerified = $this->evidenceService->resolveLastVerifiedWorkAt($record, $now);
+            $breakCloseAt = $expectedEnd && $expectedEnd->lt($now) ? $expectedEnd : $now;
+
+            foreach ($record->breaks()->whereNull('ended_at')->get() as $openBreak) {
+                $effectiveEnd = $breakCloseAt->lt($openBreak->started_at)
+                    ? $openBreak->started_at->copy()
+                    : $breakCloseAt;
+                $minutes = max(0, (int) $openBreak->started_at->diffInMinutes($effectiveEnd));
+                $openBreak->forceFill([
+                    'ended_at' => $effectiveEnd,
+                    'duration_minutes' => $minutes,
+                ])->save();
+            }
+
+            $totalBreakMinutes = (int) $record->breaks()->sum('duration_minutes');
 
             $record->forceFill([
                 'status' => AttendanceStatus::INCOMPLETE,
+                'break_minutes' => $totalBreakMinutes,
+                'last_verified_work_at' => $lastVerified ?? $record->last_verified_work_at,
+                'auto_closed_at' => $now,
             ])->save();
+
+            $this->notifyEmployeeIncompleteShift($record);
 
             $recordIds[] = $record->id;
         }
@@ -53,6 +90,26 @@ class AttendanceMaintenanceService
             'closed_count' => count($recordIds),
             'record_ids' => $recordIds,
         ];
+    }
+
+    protected function notifyEmployeeIncompleteShift(AttendanceRecord $record): void
+    {
+        try {
+            if (!$record->user) {
+                return;
+            }
+            $dateStr = $record->work_date ? $record->work_date->toDateString() : '';
+            $record->user->notify(new SystemNotification([
+                'title' => 'تنبيه: شيفت بدون تسجيل انصراف',
+                'body' => "أُغلق سجل حضور يوم {$dateStr} كـ «لم يسجل انصراف». يمكنك إرسال طلب تسوية لتحديد ساعة انصرافك الفعلية.",
+                'url' => '/attendance?tab=my',
+                'icon' => 'clock',
+                'type' => 'attendance_shift_incomplete',
+                'attendance_record_id' => $record->id,
+            ]));
+        } catch (\Throwable $e) {
+            Log::warning('Failed to notify employee of incomplete shift: ' . $e->getMessage());
+        }
     }
 
     /**
@@ -77,6 +134,7 @@ class AttendanceMaintenanceService
         }
 
         $users = User::query()
+            ->unarchived()
             ->whereIn('work_type', [WorkType::ONSITE->value, WorkType::REMOTE->value])
             ->with('departments:id,weekend_days')
             ->get();

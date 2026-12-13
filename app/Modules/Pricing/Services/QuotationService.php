@@ -68,7 +68,7 @@ class QuotationService
             'updated_at',
         ];
 
-        $baseQuery = Quotation::query();
+        $baseQuery = Quotation::query()->unarchived();
 
         if (!empty($filters['search'])) {
             $search = trim((string) $filters['search']);

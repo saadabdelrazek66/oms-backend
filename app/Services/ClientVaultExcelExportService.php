@@ -148,7 +148,9 @@ class ClientVaultExcelExportService
 
         if ($scope === ExportClientVaultRequest::SCOPE_CREDENTIALS) {
             $credIds = $validated['credential_ids'] ?? [];
-            $credentials = ClientCredential::with('client:id,name,phones,emails')
+            $credentials = ClientCredential::active()
+                ->with('client:id,name,phones,emails')
+                ->whereHas('client', fn ($q) => $q->active())
                 ->whereIn('id', $credIds)
                 ->orderBy('client_id')
                 ->orderBy('platform')
@@ -168,11 +170,11 @@ class ClientVaultExcelExportService
             return ['client_groups' => $groups];
         }
 
-        $clientsQuery = Client::query()
+        $clientsQuery = Client::active()
             ->select(['id', 'name', 'phones', 'emails'])
-            ->whereHas('credentials')
+            ->whereHas('credentials', fn ($q) => $q->active())
             ->with(['credentials' => function ($q) {
-                $q->select([
+                $q->active()->select([
                     'id', 'client_id', 'platform', 'login_url',
                     'email', 'username', 'backup_email', 'phone',
                     'password', 'two_factor_notes', 'updated_at',

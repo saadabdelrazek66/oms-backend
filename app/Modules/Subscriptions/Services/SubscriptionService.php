@@ -20,6 +20,7 @@ class SubscriptionService
     public function list(array $filters = [], int $perPage = 15): LengthAwarePaginator
     {
         return Subscription::query()
+            ->unarchived()
             ->with(['creator:id,name,email', 'updater:id,name,email'])
             ->withCount(['renewals', 'reminderLogs'])
             ->filter($filters)
@@ -162,7 +163,7 @@ class SubscriptionService
      */
     public function getSummaryStats(): array
     {
-        $all = Subscription::query()->get();
+        $all = Subscription::query()->unarchived()->get();
 
         $totalCount = $all->count();
         $pausedCount = 0;

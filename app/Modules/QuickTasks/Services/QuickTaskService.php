@@ -496,12 +496,31 @@ class QuickTaskService
         $assigneeName = $assigneeUser ? $assigneeUser->name : 'الموظف';
         $creatorName = $creatorUser ? $creatorUser->name : 'المدير';
         $reviewerName = $reviewerUser ? $reviewerUser->name : $creatorName;
-        $deadlineFormatted = $task->deadline ? $task->deadline->format('Y-m-d h:i A') : '';
         $rejectionNotes = $extra['rejection_notes'] ?? $extra['feedback_text'] ?? '';
+        $completedAt = $extra['completed_at'] ?? match ($task->status) {
+            'completed' => $task->completed_at ?? $task->updated_at,
+            'under_review' => $task->submitted_at ?? $task->updated_at,
+            default => null,
+        };
+
+        $timeData = app(\App\Services\NotificationDeadlineFormatter::class)->forDeadline($task->deadline, [
+            'source_type' => 'quick_task',
+            'source_id' => $task->id,
+            'user' => $assigneeUser,
+            'original_deadline' => $task->original_deadline,
+            'is_displaced' => (bool)$task->is_displaced,
+            'displaced_reason' => $task->displaced_reason,
+            'completed_at' => $completedAt,
+        ]);
 
         return array_merge([
             'task_title' => $task->title ?? 'مهمة سريعة',
-            'deadline' => $deadlineFormatted,
+            'deadline' => $timeData['deadline'],
+            'due_date' => $timeData['deadline'],
+            'time_remaining' => $timeData['time_remaining'],
+            'deadline_status' => $timeData['deadline_status'],
+            'shift_note' => $timeData['shift_note'],
+            'sent_at' => $timeData['sent_at'],
             'assignee_name' => $assigneeName,
             'creator_name' => $creatorName,
             'reviewer_name' => $reviewerName,
@@ -511,6 +530,7 @@ class QuickTaskService
             'manager_name' => $creatorName,
             'rejection_notes' => $rejectionNotes,
             'rejection_reason' => $rejectionNotes,
+            'link' => url("/quick-tasks?task_id={$task->id}"),
         ], $extra);
     }
 }

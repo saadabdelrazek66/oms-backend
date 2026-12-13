@@ -4,6 +4,7 @@ namespace App\Modules\Pricing\Models;
 
 use App\Models\User;
 use App\Modules\Pricing\Enums\ServiceBillingType;
+use App\Traits\Archivable;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -14,7 +15,9 @@ use Spatie\Activitylog\Traits\LogsActivity;
 
 class PricingService extends Model
 {
-    use SoftDeletes, LogsActivity;
+    use SoftDeletes, LogsActivity, Archivable {
+        scopeActive as scopeArchivableActive;
+    }
 
     protected $table = 'pricing_services';
 
@@ -73,7 +76,7 @@ class PricingService extends Model
 
     public function scopeActive(Builder $query): Builder
     {
-        return $query->where('is_active', true);
+        return $this->scopeUnarchived($query)->where('is_active', true);
     }
 
     public function scopeOrdered(Builder $query): Builder

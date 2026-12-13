@@ -402,7 +402,7 @@ class ManagerDashboardController extends Controller
         $endDate = $horizon['end_date'];
 
         // 1. جلب الموظفين (بدون مديرين) بأقل أعمدة وتجميع المهام والمنشورات باستعلامات مجمّعة (بدون N+1)
-        $usersList = User::where('role', '!=', 'manager')->get(['id', 'name', 'phone']);
+        $usersList = User::unarchived()->where('role', '!=', 'manager')->get(['id', 'name', 'phone']);
         $userIds = $usersList->pluck('id')->all();
 
         $taskStatsByUser = collect();

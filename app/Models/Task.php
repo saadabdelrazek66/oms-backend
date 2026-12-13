@@ -2,9 +2,11 @@
 
 namespace App\Models;
 
+use App\Services\ActivityLogHelper;
 use App\Services\CatalogCache;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Spatie\Activitylog\Contracts\Activity;
 use Spatie\Activitylog\Traits\LogsActivity;
 use Spatie\Activitylog\LogOptions;
 
@@ -56,7 +58,20 @@ class Task extends Model
             ->logOnlyDirty()
             ->dontSubmitEmptyLogs()
             ->useLogName('Task')
-            ->setDescriptionForEvent(fn(string $eventName) => "قام المستخدم بـ {$eventName} المهمة");
+            ->setDescriptionForEvent(fn (string $eventName) => 'تم ' . ActivityLogHelper::eventActionArabic($eventName) . ' المهمة');
+    }
+
+    public function tapActivity(Activity $activity, string $eventName): void
+    {
+        ActivityLogHelper::tapStandardEntity(
+            $activity,
+            $eventName,
+            'المهمة',
+            $this->id,
+            $this->title,
+            ['project_id' => $this->project_id],
+            self::class
+        );
     }
 
     protected static function booted(): void

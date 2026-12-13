@@ -40,7 +40,7 @@ class DispatchSubscriptionReminderJob implements ShouldQueue
     public function handle(NotificationDispatcherService $dispatcher): void
     {
         $subscription = Subscription::find($this->subscriptionId);
-        if (!$subscription) {
+        if (!$subscription || $subscription->isArchived()) {
             return;
         }
 

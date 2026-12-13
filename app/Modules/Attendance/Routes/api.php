@@ -50,6 +50,8 @@ Route::post('/heartbeat', [AttendanceEmployeeController::class, 'heartbeat'])
     ->middleware('permission:attendance.clock');
 Route::post('/presence-checks/{id}/respond', [AttendanceEmployeeController::class, 'respondPresenceCheck'])
     ->middleware('permission:attendance.clock');
+Route::post('/records/{id}/regularize', [AttendanceEmployeeController::class, 'submitRegularization'])
+    ->middleware('permission:attendance.clock');
 Route::get('/my-records', [AttendanceEmployeeController::class, 'myRecords'])
     ->middleware('permission:attendance.clock,attendance.view_own');
 Route::get('/my-devices', [AttendanceEmployeeController::class, 'myDevices'])

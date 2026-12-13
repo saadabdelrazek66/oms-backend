@@ -27,6 +27,7 @@ class HeartbeatRequest extends FormRequest
         return [
             'is_active' => ['sometimes', 'boolean'],
             'idle_seconds' => ['nullable', 'integer', 'min:0', 'max:86400'],
+            'event_type' => ['nullable', 'string', 'in:interval,pagehide'],
         ];
     }
 

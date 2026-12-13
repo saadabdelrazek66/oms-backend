@@ -8,6 +8,7 @@ use App\Modules\Subscriptions\Enums\NotificationChannel;
 use App\Modules\Subscriptions\Enums\SubscriptionCategory;
 use App\Modules\Subscriptions\Enums\SubscriptionStatus;
 use App\Modules\Subscriptions\Enums\UrgencyLevel;
+use App\Traits\Archivable;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Casts\Attribute;
@@ -20,7 +21,9 @@ use Spatie\Activitylog\Traits\LogsActivity;
 
 class Subscription extends Model
 {
-    use SoftDeletes, LogsActivity;
+    use SoftDeletes, LogsActivity, Archivable {
+        scopeActive as scopeArchivableActive;
+    }
 
     protected $table = 'subscriptions';
 
@@ -179,7 +182,7 @@ class Subscription extends Model
 
     public function scopeActive(Builder $query): Builder
     {
-        return $query->whereIn('status', [
+        return $this->scopeUnarchived($query)->whereIn('status', [
             SubscriptionStatus::ACTIVE->value,
             SubscriptionStatus::EXPIRING_SOON->value,
         ]);
@@ -187,7 +190,7 @@ class Subscription extends Model
 
     public function scopeNeedsReminderCheck(Builder $query): Builder
     {
-        return $query->whereNotIn('status', [
+        return $this->scopeUnarchived($query)->whereNotIn('status', [
             SubscriptionStatus::PAUSED->value,
             SubscriptionStatus::CANCELLED->value,
         ]);

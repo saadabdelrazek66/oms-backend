@@ -2,7 +2,10 @@
 
 namespace App\Models;
 
+use App\Services\ActivityLogHelper;
+use App\Traits\Archivable;
 use Illuminate\Database\Eloquent\Model;
+use Spatie\Activitylog\Contracts\Activity;
 use Spatie\Activitylog\LogOptions;
 use Spatie\Activitylog\Traits\LogsActivity;
 use Illuminate\Database\Eloquent\SoftDeletes;
@@ -10,7 +13,7 @@ use Illuminate\Database\Eloquent\SoftDeletes;
 
 class Department extends Model
 {
-    use LogsActivity, SoftDeletes;
+    use LogsActivity, SoftDeletes, Archivable;
     protected $fillable = ['name', 'description', 'weekend_days'];
 
     protected function casts(): array
@@ -25,7 +28,20 @@ class Department extends Model
         return LogOptions::defaults()
             ->logFillable()->logOnlyDirty()->dontSubmitEmptyLogs()
             ->useLogName('Department')
-            ->setDescriptionForEvent(fn(string $eventName) => "قام المستخدم بـ {$eventName} قسم");
+            ->setDescriptionForEvent(fn (string $eventName) => 'تم ' . ActivityLogHelper::eventActionArabic($eventName) . ' القسم');
+    }
+
+    public function tapActivity(Activity $activity, string $eventName): void
+    {
+        ActivityLogHelper::tapStandardEntity(
+            $activity,
+            $eventName,
+            'القسم',
+            $this->id,
+            $this->name,
+            ['department_id' => $this->id],
+            self::class
+        );
     }
 
     public function users()

@@ -58,6 +58,16 @@ class AttendancePolicyService
                 $limits['max_presence_timeout_minutes'] ?? 60,
                 'مهلة الرد على تحقق التواجد',
             ],
+            'monthly_forgot_checkout_allowance' => [
+                0,
+                $limits['max_forgot_checkout_allowance'] ?? 10,
+                'الحد الشهري للسماح بنسيان الانصراف',
+            ],
+            'checkout_reminder_delay_minutes' => [
+                $limits['min_checkout_reminder_delay_minutes'] ?? 5,
+                $limits['max_checkout_reminder_delay_minutes'] ?? 180,
+                'مهلة التذكير بعد نهاية الشيفت',
+            ],
         ]);
 
         $input['updated_by'] = $actor->id;

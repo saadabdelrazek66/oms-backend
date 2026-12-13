@@ -2,9 +2,11 @@
 
 namespace App\Models;
 
+use App\Services\ActivityLogHelper;
 use App\Services\CatalogCache;
 use App\Traits\Archivable;
 use Illuminate\Database\Eloquent\Model;
+use Spatie\Activitylog\Contracts\Activity;
 use Spatie\Activitylog\LogOptions;
 use Spatie\Activitylog\Traits\LogsActivity;
 use Illuminate\Database\Eloquent\SoftDeletes;
@@ -37,7 +39,20 @@ class Project extends Model
         return LogOptions::defaults()
             ->logFillable()->logOnlyDirty()->dontSubmitEmptyLogs()
             ->useLogName('Project')
-            ->setDescriptionForEvent(fn(string $eventName) => "قام المستخدم بـ {$eventName} المشروع");
+            ->setDescriptionForEvent(fn (string $eventName) => 'تم ' . ActivityLogHelper::eventActionArabic($eventName) . ' المشروع');
+    }
+
+    public function tapActivity(Activity $activity, string $eventName): void
+    {
+        ActivityLogHelper::tapStandardEntity(
+            $activity,
+            $eventName,
+            'المشروع',
+            $this->id,
+            $this->name,
+            ['project_id' => $this->id],
+            self::class
+        );
     }
 
     protected function serializeDate(\DateTimeInterface $date)

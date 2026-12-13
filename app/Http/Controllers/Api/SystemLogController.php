@@ -3,14 +3,21 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
-use Illuminate\Http\Request;
+use App\Models\ContentPlan;
+use App\Models\PlanPost;
+use App\Services\SystemLogPresenter;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 use Spatie\Activitylog\Models\Activity;
 
 class SystemLogController extends Controller
 {
+    public function __construct(
+        private readonly SystemLogPresenter $presenter
+    ) {}
+
     /**
-     * جلب سجلات النظام مع الفلاتر (بما فيها الفلتر بالصلاحية)
+     * جلب سجلات النظام مع الفلاتر والبحث وسياق الخطط والمنشورات
      */
     public function index(Request $request): JsonResponse
     {
@@ -24,9 +31,12 @@ class SystemLogController extends Controller
                 'log_name',
                 'description',
                 'event',
+                'subject_type',
+                'subject_id',
                 'causer_type',
                 'causer_id',
                 'properties',
+                'batch_uuid',
                 'created_at',
             ])
             ->latest();
@@ -36,9 +46,9 @@ class SystemLogController extends Controller
             $query->where('causer_id', $request->user_id);
         }
 
-        // 🔴 الجديد: فلتر بصلاحية المستخدم (مدير / موظف) 🔴
+        // فلتر بصلاحية المستخدم (مدير / موظف)
         if ($request->filled('role')) {
-            $query->whereHas('causer', function($q) use ($request) {
+            $query->whereHas('causer', function ($q) use ($request) {
                 $q->where('role', $request->role);
             });
         }
@@ -53,40 +63,94 @@ class SystemLogController extends Controller
             $query->where('event', $request->event);
         }
 
+        // فلتر برقم الخطة مباشرة
+        if ($request->filled('plan_id') && is_numeric($request->plan_id)) {
+            $planId = (int) $request->plan_id;
+            $postIds = PlanPost::where('content_plan_id', $planId)->pluck('id');
+            $query->where(function ($q) use ($planId, $postIds) {
+                $q->where(function ($cp) use ($planId) {
+                    $cp->where('subject_type', ContentPlan::class)
+                        ->where('subject_id', $planId);
+                })->orWhere('properties->context->plan_id', $planId);
+
+                if ($postIds->isNotEmpty()) {
+                    $q->orWhere(function ($pp) use ($postIds) {
+                        $pp->where('subject_type', PlanPost::class)
+                            ->whereIn('subject_id', $postIds);
+                    });
+                }
+            });
+        }
+
+        // فلتر برقم المنشور مباشرة
+        if ($request->filled('post_id') && is_numeric($request->post_id)) {
+            $postId = (int) $request->post_id;
+            $query->where(function ($q) use ($postId) {
+                $q->where(function ($pp) use ($postId) {
+                    $pp->where('subject_type', PlanPost::class)
+                        ->where('subject_id', $postId);
+                })->orWhere('properties->context->post_id', $postId);
+            });
+        }
+
+        // بحث نصي أو بالرقم (ID / اسم الخطة / الوصف / المسار)
+        if ($request->filled('search')) {
+            $rawSearch = trim((string) $request->input('search'));
+            $numericTerm = ltrim($rawSearch, '#');
+
+            $matchingPlanIds = ContentPlan::withTrashed()
+                ->where('name', 'like', "%{$rawSearch}%")
+                ->limit(100)
+                ->pluck('id');
+
+            $matchingPostIds = $matchingPlanIds->isNotEmpty()
+                ? PlanPost::whereIn('content_plan_id', $matchingPlanIds)->limit(300)->pluck('id')
+                : collect();
+
+            $query->where(function ($q) use ($rawSearch, $numericTerm, $matchingPlanIds, $matchingPostIds) {
+                $q->where('description', 'like', "%{$rawSearch}%")
+                    ->orWhere('log_name', 'like', "%{$rawSearch}%");
+
+                if ($numericTerm !== '' && ctype_digit($numericTerm)) {
+                    $idNum = (int) $numericTerm;
+                    $q->orWhere('id', $idNum)
+                        ->orWhere('subject_id', $idNum)
+                        ->orWhere('properties->context->plan_id', $idNum)
+                        ->orWhere('properties->context->post_id', $idNum);
+                }
+
+                if ($matchingPlanIds->isNotEmpty()) {
+                    $q->orWhere(function ($cp) use ($matchingPlanIds) {
+                        $cp->where('subject_type', ContentPlan::class)
+                            ->whereIn('subject_id', $matchingPlanIds);
+                    });
+                }
+
+                if ($matchingPostIds->isNotEmpty()) {
+                    $q->orWhere(function ($pp) use ($matchingPostIds) {
+                        $pp->where('subject_type', PlanPost::class)
+                            ->whereIn('subject_id', $matchingPostIds);
+                    });
+                }
+            });
+        }
+
         // فلتر التاريخ
         if ($request->filled('date_from') && $request->filled('date_to')) {
             $query->whereBetween('created_at', [
                 $request->date_from . ' 00:00:00',
-                $request->date_to . ' 23:59:59'
+                $request->date_to . ' 23:59:59',
             ]);
         }
 
         $perPage = min(50, max(5, (int) $request->input('per_page', 20)));
         $logs = $query->paginate($perPage);
-
-        $logs->getCollection()->transform(function ($log) {
-            $props = $log->properties;
-            $hasDetails = $props instanceof \Illuminate\Support\Collection
-                ? $props->isNotEmpty()
-                : !empty($props);
-
-            return [
-                'id' => $log->id,
-                'description' => $log->description,
-                'module' => $log->log_name,
-                'event' => $log->event ?? 'custom',
-                'causer' => $log->causer ? $log->causer->name : 'النظام',
-                'causer_role' => $log->causer ? $log->causer->role : 'system', // إرجاع الدور للفرونت
-                'causer_id' => $log->causer_id,
-                'has_details' => $hasDetails,
-                'created_at' => $log->created_at->format('Y-m-d h:i:s A'),
-                'time_human' => $log->created_at->diffForHumans(),
-            ];
-        });
+        $presented = $this->presenter->presentCollection($logs->getCollection());
+        $logs->setCollection($presented);
 
         return response()->json([
             'status' => 'success',
-            'data' => $logs
+            'data' => $logs,
         ]);
     }
 
@@ -103,19 +167,7 @@ class SystemLogController extends Controller
 
         return response()->json([
             'status' => 'success',
-            'data' => [
-                'id' => $log->id,
-                'description' => $log->description,
-                'module' => $log->log_name,
-                'event' => $log->event ?? 'custom',
-                'causer' => $log->causer ? $log->causer->name : 'النظام',
-                'causer_role' => $log->causer ? $log->causer->role : 'system',
-                'causer_id' => $log->causer_id,
-                'properties' => $log->properties,
-                'has_details' => true,
-                'created_at' => $log->created_at->format('Y-m-d h:i:s A'),
-                'time_human' => $log->created_at->diffForHumans(),
-            ],
+            'data' => $this->presenter->presentDetail($log),
         ]);
     }
 

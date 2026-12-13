@@ -24,6 +24,12 @@ class CheckPermission
             ], 401);
         }
 
+        if (method_exists($user, 'isArchived') && $user->isArchived()) {
+            return response()->json([
+                'message' => 'هذا الحساب مؤرشف ولا يمكنه الوصول للنظام.'
+            ], 403);
+        }
+
         // المدير يمتلك كافة الصلاحيات دائماً دون أي قيود
         if ($user->isManager()) {
             return $next($request);

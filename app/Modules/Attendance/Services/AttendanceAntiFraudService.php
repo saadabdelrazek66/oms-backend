@@ -23,7 +23,7 @@ class AttendanceAntiFraudService
         FraudFlagType::MISSED_PRESENCE_CHECKS->value => 20,
         FraudFlagType::SHARED_IP_COLLISION->value => 15,
         FraudFlagType::GPS_LOW_ACCURACY->value => 15,
-        FraudFlagType::IDLE_TIMEOUT->value => 15,
+        FraudFlagType::IDLE_TIMEOUT->value => 0,
     ];
 
     public function __construct(
@@ -241,6 +241,10 @@ class AttendanceAntiFraudService
             $typeValue = $flag->flag_type instanceof FraudFlagType
                 ? $flag->flag_type->value
                 : (string) $flag->flag_type;
+
+            if ($typeValue === FraudFlagType::IDLE_TIMEOUT->value) {
+                continue;
+            }
 
             if ($typeValue === FraudFlagType::MISSED_PRESENCE_CHECKS->value) {
                 $hasUnresolvedMissedFlag = true;

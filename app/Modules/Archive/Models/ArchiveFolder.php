@@ -57,6 +57,55 @@ class ArchiveFolder extends Model
             'icon' => '⚡',
             'description' => 'أرشيف المهام السريعة المكتملة والمنتهية.',
         ],
+        'clients' => [
+            'name' => 'العملاء والشركات',
+            'slug' => 'clients',
+            'color' => '#06b6d4',
+            'icon' => '🏢',
+            'description' => 'أرشيف العملاء والشركات المتوقفة مع الحفاظ على تاريخ خططهم ومعاملاتهم المالية.',
+        ],
+        'client_credentials' => [
+            'name' => 'خزنة العملاء',
+            'slug' => 'client-credentials',
+            'color' => '#10b981',
+            'icon' => '🔐',
+            'description' => 'أرشيف حسابات ومنصات خزنة العملاء بدون كشف كلمات المرور أو الأسرار.',
+        ],
+        'quotations' => [
+            'name' => 'عروض الأسعار والفواتير',
+            'slug' => 'quotations',
+            'color' => '#f59e0b',
+            'icon' => '📄',
+            'description' => 'أرشيف عروض الأسعار المنتهية أو المرفوضة والفواتير المؤرشفة.',
+        ],
+        'pricing_services' => [
+            'name' => 'خدمات التسعير',
+            'slug' => 'pricing-services',
+            'color' => '#ec4899',
+            'icon' => '🏷️',
+            'description' => 'أرشيف بنود وخدمات كتالوج التسعير المتوقفة أو المستبدلة.',
+        ],
+        'subscriptions' => [
+            'name' => 'اشتراكات الشركة',
+            'slug' => 'subscriptions',
+            'color' => '#8b5cf6',
+            'icon' => '💳',
+            'description' => 'أرشيف اشتراكات الدومينات والاستضافة والأدوات الملغاة أو المنتهية.',
+        ],
+        'departments' => [
+            'name' => 'إدارة الأقسام',
+            'slug' => 'departments',
+            'color' => '#6366f1',
+            'icon' => '🏛️',
+            'description' => 'أرشيف الأقسام التنظيمية المدمجة أو المتوقفة مع حفظ سجل مشاريعها.',
+        ],
+        'users' => [
+            'name' => 'إدارة المستخدمين',
+            'slug' => 'users',
+            'color' => '#ef4444',
+            'icon' => '👥',
+            'description' => 'أرشيف الموظفين السابقين مع الحفاظ الكامل على سجل حضورهم ونقاطهم ورواتبهم.',
+        ],
     ];
 
     public function parent(): BelongsTo

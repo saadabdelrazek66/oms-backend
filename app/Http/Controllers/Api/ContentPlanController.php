@@ -137,13 +137,11 @@ class ContentPlanController extends Controller
 
         $plans->getCollection()->transform(function ($plan) {
             $driveLinks = $plan->client?->driveLinks;
-            $reviewFolder = $driveLinks ? $driveLinks->where('title', DriveLinkType::PLAN_REVIEW->value)->first() : null;
-            $finalFolder = $driveLinks ? $driveLinks->where('title', DriveLinkType::PLAN_FINAL_DELIVERY->value)->first() : null;
-
-            $plan->folders = [
-                'review_link' => $reviewFolder ? ($reviewFolder->url ?? $reviewFolder->link) : null, 
-                'final_delivery_link' => $finalFolder ? ($finalFolder->url ?? $finalFolder->link) : null,
-            ];
+            $plan->folders = $this->resolveDriveFoldersPayload(
+                $driveLinks,
+                [DriveLinkType::PLAN_REVIEW->value],
+                [DriveLinkType::PLAN_FINAL_DELIVERY->value]
+            );
 
             // Folders are already projected above; drop duplicate nested driveLinks from card payload.
             $plan->client?->unsetRelation('driveLinks');
@@ -179,13 +177,20 @@ class ContentPlanController extends Controller
         ]);
 
         $driveLinks = $content_plan->client?->driveLinks;
-        $reviewFolder = $driveLinks ? $driveLinks->where('title', DriveLinkType::PLAN_REVIEW->value)->first() : null;
-        $finalFolder = $driveLinks ? $driveLinks->where('title', DriveLinkType::PLAN_FINAL_DELIVERY->value)->first() : null;
 
-        $content_plan->folders = [
-            'review_link' => $reviewFolder ? ($reviewFolder->url ?? $reviewFolder->link) : null,
-            'final_delivery_link' => $finalFolder ? ($finalFolder->url ?? $finalFolder->link) : null,
-        ];
+        $content_plan->folders = $this->resolveDriveFoldersPayload(
+            $driveLinks,
+            [DriveLinkType::PLAN_REVIEW->value],
+            [DriveLinkType::PLAN_FINAL_DELIVERY->value]
+        );
+
+        // Posts Spreadsheet Board prioritizes post-level Drive folders (falling back to plan-level or matching review/delivery links)
+        $content_plan->post_folders = $this->resolveDriveFoldersPayload(
+            $driveLinks,
+            [DriveLinkType::POST_REVIEW->value, DriveLinkType::PLAN_REVIEW->value],
+            [DriveLinkType::POST_FINAL_DELIVERY->value, DriveLinkType::PLAN_FINAL_DELIVERY->value],
+            true
+        );
 
         $content_plan->client?->unsetRelation('driveLinks');
 
@@ -304,15 +309,15 @@ class ContentPlanController extends Controller
             'items:id,content_plan_id,plan_item_estimate_id,item_name,quantity,hours_per_unit,total_hours',
         ]);
 
-        $title = $this->templateService->renderTitle('plan_assigned', [
-            'client_name' => $plan->client?->name ?? '',
-            'plan_name' => $plan->name ?? '',
-        ]) ?? 'إسناد خطة عمل جديدة 🆕';
+        $planData = $this->buildPlanTemplateData(
+            $plan,
+            $plan->planned_initial_delivery_date ?? $plan->planned_delivery_date
+        );
 
-        $body = $this->templateService->render('plan_assigned', [
-            'client_name' => $plan->client?->name ?? '',
-            'plan_name' => $plan->name ?? '',
-        ], false) ?? "تم تعيينك للعمل على خطة المحتوى الخاصة بالعميل {$plan->client->name}.";
+        $title = $this->templateService->renderTitle('plan_assigned', $planData) ?? 'إسناد خطة عمل جديدة 🆕';
+
+        $body = $this->templateService->render('plan_assigned', $planData, false)
+            ?? "تم تعيينك للعمل على خطة المحتوى الخاصة بالعميل {$plan->client->name}.";
 
         Notification::send($plan->users, new SystemNotification([
             'title' => $title,
@@ -338,9 +343,17 @@ class ContentPlanController extends Controller
             'users:id,name,phone,role,job_title',
         ]);
 
+        $planData = $this->buildPlanTemplateData(
+            $plan,
+            $plan->planned_initial_delivery_date ?? $plan->planned_delivery_date
+        );
+        $deadlineSuffix = ($planData['deadline'] ?? 'غير محدد') !== 'غير محدد'
+            ? " (الموعد: {$planData['deadline']} - {$planData['time_remaining']})"
+            : '';
+
         Notification::send($plan->users, new SystemNotification([
             'title' => 'تحديث في تفاصيل الخطة 🔄',
-            'body' => "تم تعديل تفاصيل ومواعيد خطة العميل {$plan->client->name}.",
+            'body' => "تم تعديل تفاصيل ومواعيد خطة العميل {$plan->client->name}.{$deadlineSuffix}",
             'url' => "/plan-board/{$plan->id}",
             'icon' => 'refresh'
         ]));
@@ -373,17 +386,23 @@ class ContentPlanController extends Controller
         $plan = $this->service->submitForReview($content_plan, $request->user()->id, $validated['link'], $request->input('notes'));
         $plan->load('client');
 
-        $title = $this->templateService->renderTitle('plan_review_needed', [
-            'client_name' => $plan->client?->name ?? '',
-            'plan_name' => $plan->name ?? '',
-            'submitter_name' => $request->user()->name,
-        ]) ?? 'خطة بانتظار المراجعة ⏳';
+        $planData = $this->buildPlanTemplateData(
+            $plan,
+            $plan->planned_review_date ?? $plan->planned_initial_delivery_date ?? $plan->planned_delivery_date,
+            now(),
+            [
+                'submitter_name' => $request->user()->name,
+                'employee_name' => $request->user()->name,
+                'reviewer_name' => 'الإدارة',
+                'file_link' => $validated['link'],
+                'notes' => $request->input('notes') ?: 'لا توجد ملاحظات',
+            ]
+        );
 
-        $body = $this->templateService->render('plan_review_needed', [
-            'client_name' => $plan->client?->name ?? '',
-            'plan_name' => $plan->name ?? '',
-            'submitter_name' => $request->user()->name,
-        ], false) ?? "قام {$request->user()->name} بتسليم خطة العميل {$plan->client->name} للمراجعة الداخلية.";
+        $title = $this->templateService->renderTitle('plan_review_needed', $planData) ?? 'خطة بانتظار المراجعة ⏳';
+
+        $body = $this->templateService->render('plan_review_needed', $planData, false)
+            ?? "قام {$request->user()->name} بتسليم خطة العميل {$plan->client->name} للمراجعة الداخلية.";
 
         $managers = User::where('role', 'manager')->get();
         Notification::send($managers, new SystemNotification([
@@ -415,17 +434,22 @@ class ContentPlanController extends Controller
         $plan = $this->service->submitFinalDelivery($content_plan, $validated['link'], $request->input('notes'));
         $plan->load('client');
 
-        $title = $this->templateService->renderTitle('client_final_delivery', [
-            'client_name' => $plan->client?->name ?? '',
-            'plan_name' => $plan->name ?? '',
-            'drive_link' => $validated['link'],
-        ]) ?? 'تسليم نهائي مكتمل 🚀';
+        $planData = $this->buildPlanTemplateData(
+            $plan,
+            $plan->planned_delivery_date,
+            $plan->actual_delivery_date ?? now(),
+            [
+                'manager_name' => 'الإدارة',
+                'final_link' => $validated['link'],
+                'drive_link' => $validated['link'],
+                'notes' => $request->input('notes') ?: 'لا توجد ملاحظات',
+            ]
+        );
 
-        $body = $this->templateService->render('client_final_delivery', [
-            'client_name' => $plan->client?->name ?? '',
-            'plan_name' => $plan->name ?? '',
-            'drive_link' => $validated['link'],
-        ], false) ?? "تم التسليم النهائي لخطة العميل {$plan->client->name} للعميل بنجاح.";
+        $title = $this->templateService->renderTitle('manager_delivery', $planData) ?? 'تسليم نهائي مكتمل 🚀';
+
+        $body = $this->templateService->render('manager_delivery', $planData, false)
+            ?? "تم التسليم النهائي لخطة العميل {$plan->client->name} للعميل بنجاح.";
 
         $managers = User::where('role', 'manager')->get();
         Notification::send($managers, new SystemNotification([
@@ -449,17 +473,19 @@ class ContentPlanController extends Controller
         $plan = $this->service->approvePlan($content_plan, $request->user()->id);
         $plan->load(['client', 'users']);
 
-        $title = $this->templateService->renderTitle('plan_approved_internal', [
-            'client_name' => $plan->client?->name ?? '',
-            'plan_name' => $plan->name ?? '',
-            'manager_name' => $request->user()->name,
-        ]) ?? 'تم اعتماد الخطة بنجاح ✅';
+        $planData = $this->buildPlanTemplateData(
+            $plan,
+            $plan->planned_delivery_date,
+            null,
+            [
+                'manager_name' => $request->user()->name,
+            ]
+        );
 
-        $body = $this->templateService->render('plan_approved_internal', [
-            'client_name' => $plan->client?->name ?? '',
-            'plan_name' => $plan->name ?? '',
-            'manager_name' => $request->user()->name,
-        ], false) ?? "تم اعتماد خطة العميل {$plan->client->name} وهي الآن جاهزة للتسليم النهائي.";
+        $title = $this->templateService->renderTitle('plan_approved_internal', $planData) ?? 'تم اعتماد الخطة بنجاح ✅';
+
+        $body = $this->templateService->render('plan_approved_internal', $planData, false)
+            ?? "تم اعتماد خطة العميل {$plan->client->name} وهي الآن جاهزة للتسليم النهائي.";
 
         Notification::send($plan->users, new SystemNotification([
             'title' => $title,
@@ -483,19 +509,21 @@ class ContentPlanController extends Controller
         $plan = $this->service->rejectPlan($content_plan, $request->user()->id, $request->notes);
         $plan->load(['client', 'users']);
 
-        $title = $this->templateService->renderTitle('plan_rejected', [
-            'client_name' => $plan->client?->name ?? '',
-            'plan_name' => $plan->name ?? '',
-            'manager_name' => $request->user()->name,
-            'rejection_reason' => $request->notes,
-        ]) ?? 'تعديلات مطلوبة على الخطة ⚠️';
+        $planData = $this->buildPlanTemplateData(
+            $plan,
+            $plan->planned_review_date ?? $plan->planned_delivery_date ?? $plan->planned_initial_delivery_date,
+            null,
+            [
+                'manager_name' => $request->user()->name,
+                'rejection_reason' => $request->notes,
+                'rejection_notes' => $request->notes,
+            ]
+        );
 
-        $body = $this->templateService->render('plan_rejected', [
-            'client_name' => $plan->client?->name ?? '',
-            'plan_name' => $plan->name ?? '',
-            'manager_name' => $request->user()->name,
-            'rejection_reason' => $request->notes,
-        ], false) ?? "قام المدير بإضافة ملاحظات على خطة العميل {$plan->client->name}، يرجى تعديلها.";
+        $title = $this->templateService->renderTitle('plan_rejected', $planData) ?? 'تعديلات مطلوبة على الخطة ⚠️';
+
+        $body = $this->templateService->render('plan_rejected', $planData, false)
+            ?? "قام المدير بإضافة ملاحظات على خطة العميل {$plan->client->name}، يرجى تعديلها.";
 
         Notification::send($plan->users, new SystemNotification([
             'title' => $title,
@@ -673,15 +701,12 @@ class ContentPlanController extends Controller
             $contentPlan->save();
             $message = 'تم تسجيل اعتماد العميل بنجاح وتم فتح مرحلة التسليم النهائي ✅';
 
-            $title = $this->templateService->renderTitle('client_plan_approved', [
-                'client_name' => $contentPlan->client?->name ?? '',
-                'plan_name' => $contentPlan->name ?? '',
-            ]) ?? 'اعتماد العميل للخطة ✅';
+            $planData = $this->buildPlanTemplateData($contentPlan, $contentPlan->planned_delivery_date);
 
-            $body = $this->templateService->render('client_plan_approved', [
-                'client_name' => $contentPlan->client?->name ?? '',
-                'plan_name' => $contentPlan->name ?? '',
-            ], false) ?? "تم اعتماد خطة العميل ({$contentPlan->client->name}) بنجاح. أصبحت مرحلة التسليم النهائي متاحة الآن.";
+            $title = $this->templateService->renderTitle('client_plan_approved', $planData) ?? 'اعتماد العميل للخطة ✅';
+
+            $body = $this->templateService->render('client_plan_approved', $planData, false)
+                ?? "تم اعتماد خطة العميل ({$contentPlan->client->name}) بنجاح. أصبحت مرحلة التسليم النهائي متاحة الآن.";
 
             // إشعار أعضاء فريق العمل
             Notification::send($contentPlan->users, new SystemNotification([
@@ -698,5 +723,67 @@ class ContentPlanController extends Controller
             'message' => $message,
             'data' => $contentPlan
         ]);
+    }
+
+    /**
+     * تجهيز متغيرات قوالب إشعارات خطط المحتوى شاملة بيانات الموعد والوقت المتبقي
+     */
+    private function buildPlanTemplateData(ContentPlan $plan, $stageDeadline = null, $completedAt = null, array $extra = []): array
+    {
+        $plan->loadMissing(['client', 'users:id,name']);
+        $employeeNames = $plan->users?->pluck('name')->filter()->implode('، ');
+        $targetDeadline = $stageDeadline ?? $plan->planned_delivery_date ?? $plan->planned_initial_delivery_date;
+
+        $timeData = app(\App\Services\NotificationDeadlineFormatter::class)->forDeadline($targetDeadline, [
+            'completed_at' => $completedAt,
+        ]);
+
+        return array_merge([
+            'client_name' => $plan->client?->name ?? '',
+            'plan_name' => $plan->name ?? '',
+            'employee_name' => $employeeNames ?: 'الزميل',
+            'link' => url("/plan-board/{$plan->id}"),
+            'file_link' => $plan->final_link ?? $plan->initial_link ?? url("/plan-board/{$plan->id}"),
+            'final_link' => $plan->final_link ?? url("/plan-board/{$plan->id}"),
+            'drive_link' => $plan->final_link ?? $plan->initial_link ?? url("/plan-board/{$plan->id}"),
+        ], $timeData, $extra);
+    }
+
+    private function resolveDriveFoldersPayload($driveLinks, array $reviewTitles, array $finalTitles, bool $allowKeywordFallback = false): array
+    {
+        if (!$driveLinks) {
+            return ['review_link' => null, 'final_delivery_link' => null];
+        }
+
+        $pickUrl = function (array $exactTitles, array $keywords) use ($driveLinks, $allowKeywordFallback): ?string {
+            foreach ($exactTitles as $title) {
+                $match = $driveLinks->firstWhere('title', $title);
+                $url = $match ? ($match->url ?? $match->link ?? null) : null;
+                if (is_string($url) && trim($url) !== '') {
+                    return trim($url);
+                }
+            }
+
+            if ($allowKeywordFallback) {
+                foreach ($driveLinks as $item) {
+                    $t = (string) ($item->title ?? '');
+                    foreach ($keywords as $kw) {
+                        if ($t !== '' && str_contains($t, $kw)) {
+                            $url = $item->url ?? $item->link ?? null;
+                            if (is_string($url) && trim($url) !== '') {
+                                return trim($url);
+                            }
+                        }
+                    }
+                }
+            }
+
+            return null;
+        };
+
+        return [
+            'review_link' => $pickUrl($reviewTitles, ['مراجعة']),
+            'final_delivery_link' => $pickUrl($finalTitles, ['تسليم نهائي']),
+        ];
     }
 }

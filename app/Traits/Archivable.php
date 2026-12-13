@@ -27,9 +27,14 @@ trait Archivable
         ]);
     }
 
-    public function scopeActive(Builder $query): Builder
+    public function scopeUnarchived(Builder $query): Builder
     {
         return $query->whereNull($this->qualifyColumn('archived_at'));
+    }
+
+    public function scopeActive(Builder $query): Builder
+    {
+        return $this->scopeUnarchived($query);
     }
 
     public function scopeArchived(Builder $query): Builder

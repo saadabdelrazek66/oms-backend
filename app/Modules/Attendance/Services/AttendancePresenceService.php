@@ -43,6 +43,18 @@ class AttendancePresenceService
             ->whereNull('check_out_at')
             ->first();
 
+        // Fallback to an active midnight-crossing shift started within the last 24h
+        if (!$record) {
+            $record = AttendanceRecord::query()
+                ->where('user_id', $user->id)
+                ->whereNotNull('check_in_at')
+                ->whereNull('check_out_at')
+                ->where('status', '!=', \App\Modules\Attendance\Enums\AttendanceStatus::INCOMPLETE->value)
+                ->where('check_in_at', '>=', $now->copy()->subHours(24))
+                ->orderByDesc('check_in_at')
+                ->first();
+        }
+
         if (!$record) {
             throw ValidationException::withMessages([
                 'attendance' => ['لا توجد جلسة عمل مفتوحة لتحديث النشاط عليها.'],
@@ -51,6 +63,18 @@ class AttendancePresenceService
 
         $policy = AttendancePolicy::current();
         $onBreak = $record->breaks()->whereNull('ended_at')->exists();
+        $eventType = (string) ($payload['event_type'] ?? 'interval');
+
+        if ($eventType === 'pagehide') {
+            $record->forceFill(['last_heartbeat_at' => $now])->save();
+
+            return [
+                'record' => $record->fresh(['fraudFlags']),
+                'on_break' => $onBreak,
+                'expired_checks' => 0,
+                'active_pending_check' => null,
+            ];
+        }
 
         $deltaMinutes = $record->last_heartbeat_at
             ? min(120, max(0, (int) $record->last_heartbeat_at->diffInMinutes($now)))
@@ -59,40 +83,14 @@ class AttendancePresenceService
         if ($onBreak) {
             $record->forceFill(['last_heartbeat_at' => $now])->save();
         } else {
-            $isActive = array_key_exists('is_active', $payload) ? (bool) $payload['is_active'] : true;
-            $idleSeconds = max(0, (int) ($payload['idle_seconds'] ?? 0));
-            $idleThresholdSeconds = max(60, (int) $policy->idle_threshold_minutes * 60);
-
-            $consideredIdle = !$isActive || $idleSeconds >= $idleThresholdSeconds;
-
-            if ($consideredIdle) {
-                $increment = $deltaMinutes > 0
-                    ? $deltaMinutes
-                    : (int) floor($idleSeconds / 60);
-                $newIdleMinutes = (int) $record->idle_minutes + $increment;
-
-                $record->forceFill([
-                    'idle_minutes' => $newIdleMinutes,
-                    'last_heartbeat_at' => $now,
-                ])->save();
-
-                $flagThreshold = max(15, (int) $policy->idle_threshold_minutes * 2);
-                if ($newIdleMinutes >= $flagThreshold) {
-                    $this->antiFraudService->recordFlag(
-                        $record,
-                        FraudFlagType::IDLE_TIMEOUT,
-                        'medium',
-                        "تراكمت فترة خمول قدرها {$newIdleMinutes} دقيقة أثناء الدوام دون نشاط فعلي.",
-                        ['idle_minutes' => $newIdleMinutes, 'threshold_minutes' => $flagThreshold]
-                    );
-                }
-            } else {
-                $record->forceFill([
-                    'active_minutes' => (int) $record->active_minutes + $deltaMinutes,
-                    'last_activity_at' => $now,
-                    'last_heartbeat_at' => $now,
-                ])->save();
-            }
+            // Every active session heartbeat counts as connected attendance time, even when
+            // the employee is working in external apps (e.g. design/editing tools) away from OMS.
+            $record->forceFill([
+                'active_minutes' => (int) $record->active_minutes + $deltaMinutes,
+                'last_activity_at' => $now,
+                'last_verified_work_at' => $now,
+                'last_heartbeat_at' => $now,
+            ])->save();
         }
 
         $expiredCount = $this->expireOverdueChecksForRecord($record, $now);
@@ -197,6 +195,12 @@ class AttendancePresenceService
             'webauthn_verified' => $webauthnVerified,
             'response_ip' => $payload['ip'] ?? null,
         ])->save();
+
+        if ($record) {
+            $record->forceFill([
+                'last_verified_work_at' => $now,
+            ])->save();
+        }
 
         return $check->fresh();
     }

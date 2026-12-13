@@ -2,10 +2,12 @@
 
 namespace App\Models;
 
+use App\Services\ActivityLogHelper;
 use App\Services\CatalogCache;
 use App\Traits\Archivable;
 use Carbon\CarbonPeriod;
 use Illuminate\Database\Eloquent\Model;
+use Spatie\Activitylog\Contracts\Activity;
 use Spatie\Activitylog\LogOptions;
 use Spatie\Activitylog\Traits\LogsActivity;
 use Illuminate\Database\Eloquent\SoftDeletes;
@@ -71,7 +73,35 @@ class ContentPlan extends Model
         return LogOptions::defaults()
             ->logFillable()->logOnlyDirty()->dontSubmitEmptyLogs()
             ->useLogName('ContentPlan')
-            ->setDescriptionForEvent(fn(string $eventName) => "قام المستخدم بـ {$eventName} خطة المحتوى");
+            ->setDescriptionForEvent(function (string $eventName) {
+                $action = ActivityLogHelper::eventActionArabic($eventName);
+                $planName = $this->name ?: 'غير مسماة';
+                $planId = $this->id ? " (#{$this->id})" : '';
+
+                return "تم {$action} خطة المحتوى: «{$planName}»{$planId}";
+            });
+    }
+
+    public function tapActivity(Activity $activity, string $eventName): void
+    {
+        $this->loadMissing('client:id,name');
+
+        $action = ActivityLogHelper::eventActionArabic($eventName);
+        $planName = $this->name ?: 'غير مسماة';
+        $planId = $this->id ? " (#{$this->id})" : '';
+        $activity->description = "تم {$action} خطة المحتوى: «{$planName}»{$planId}";
+
+        ActivityLogHelper::mergeActivityProperties($activity, [
+            'entity_type' => 'content_plan',
+            'plan_id' => $this->id,
+            'plan_name' => $this->name,
+            'plan_type' => $this->plan_type,
+            'client_id' => $this->client_id,
+            'client_name' => $this->client?->name,
+        ], [
+            'subject_model' => self::class,
+            'subject_id' => $this->id,
+        ]);
     }
 
     protected static function booted()

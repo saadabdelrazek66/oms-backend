@@ -2,15 +2,23 @@
 
 namespace App\Modules\Archive\Controllers;
 
+use App\Enums\Role;
 use App\Http\Controllers\Controller;
+use App\Models\Client;
+use App\Models\ClientCredential;
 use App\Models\ContentPlan;
+use App\Models\Department;
 use App\Models\PlanPost;
 use App\Models\Project;
+use App\Models\User;
 use App\Modules\Archive\Models\ArchiveExternalItem;
 use App\Modules\Archive\Models\ArchiveFolder;
 use App\Modules\Archive\Services\ArchiveLifecycleService;
 use App\Modules\Archive\Services\AutoArchiveService;
+use App\Modules\Pricing\Models\PricingService;
+use App\Modules\Pricing\Models\Quotation;
 use App\Modules\QuickTasks\Models\QuickTask;
+use App\Modules\Subscriptions\Models\Subscription;
 use App\Services\SettingService;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Model;
@@ -50,6 +58,55 @@ class ArchiveController extends Controller
             'label' => 'مهمة سريعة',
             'with' => ['assignee:id,name', 'creator:id,name', 'archivedByUser:id,name', 'archiveFolder:id,name'],
             'columns' => ['id', 'created_by', 'assigned_to', 'title', 'status', 'deadline', 'archive_folder_id', 'archived_at', 'archived_by', 'archive_reason', 'is_auto_archived'],
+        ],
+        'clients' => [
+            'class' => Client::class,
+            'item_type' => 'client',
+            'label' => 'عميل',
+            'with' => ['salesRep:id,name', 'archivedByUser:id,name', 'archiveFolder:id,name'],
+            'columns' => ['id', 'name', 'sales_rep_id', 'phones', 'emails', 'archive_folder_id', 'archived_at', 'archived_by', 'archive_reason', 'is_auto_archived', 'created_at'],
+        ],
+        'client_credentials' => [
+            'class' => ClientCredential::class,
+            'item_type' => 'client_credential',
+            'label' => 'حساب خزنة',
+            'with' => ['client:id,name', 'archivedByUser:id,name', 'archiveFolder:id,name'],
+            'columns' => ['id', 'client_id', 'platform', 'login_url', 'archive_folder_id', 'archived_at', 'archived_by', 'archive_reason', 'is_auto_archived', 'created_at'],
+        ],
+        'quotations' => [
+            'class' => Quotation::class,
+            'item_type' => 'quotation',
+            'label' => 'عرض سعر',
+            'with' => ['client:id,name', 'archivedByUser:id,name', 'archiveFolder:id,name'],
+            'columns' => ['id', 'quotation_number', 'document_type', 'status', 'title', 'client_id', 'client_name', 'client_company', 'total_amount', 'currency', 'issue_date', 'valid_until', 'archive_folder_id', 'archived_at', 'archived_by', 'archive_reason', 'is_auto_archived'],
+        ],
+        'pricing_services' => [
+            'class' => PricingService::class,
+            'item_type' => 'pricing_service',
+            'label' => 'خدمة تسعير',
+            'with' => ['category:id,name', 'archivedByUser:id,name', 'archiveFolder:id,name'],
+            'columns' => ['id', 'category_id', 'code', 'name', 'billing_type', 'unit_price', 'currency', 'is_active', 'archive_folder_id', 'archived_at', 'archived_by', 'archive_reason', 'is_auto_archived', 'created_at'],
+        ],
+        'subscriptions' => [
+            'class' => Subscription::class,
+            'item_type' => 'subscription',
+            'label' => 'اشتراك',
+            'with' => ['archivedByUser:id,name', 'archiveFolder:id,name'],
+            'columns' => ['id', 'name', 'category', 'provider_name', 'domain_or_identifier', 'amount', 'currency', 'billing_cycle', 'status', 'next_expiry_date', 'archive_folder_id', 'archived_at', 'archived_by', 'archive_reason', 'is_auto_archived'],
+        ],
+        'departments' => [
+            'class' => Department::class,
+            'item_type' => 'department',
+            'label' => 'قسم',
+            'with' => ['archivedByUser:id,name', 'archiveFolder:id,name'],
+            'columns' => ['id', 'name', 'description', 'weekend_days', 'archive_folder_id', 'archived_at', 'archived_by', 'archive_reason', 'is_auto_archived', 'created_at'],
+        ],
+        'users' => [
+            'class' => User::class,
+            'item_type' => 'user',
+            'label' => 'مستخدم',
+            'with' => ['departments:id,name', 'archivedByUser:id,name', 'archiveFolder:id,name'],
+            'columns' => ['id', 'name', 'email', 'role', 'job_title', 'work_type', 'hire_date', 'archive_folder_id', 'archived_at', 'archived_by', 'archive_reason', 'is_auto_archived', 'created_at'],
         ],
     ];
 
@@ -108,18 +165,24 @@ class ArchiveController extends Controller
     /**
      * GET /api/archive/tree
      */
-    public function tree()
+    public function tree(Request $request)
     {
         ArchiveFolder::ensureSystemFolders();
 
         $folders = ArchiveFolder::orderByDesc('is_system')
             ->orderBy('name')
-            ->get(['id', 'parent_id', 'name', 'module_key', 'is_system', 'color', 'icon']);
+            ->get(['id', 'parent_id', 'name', 'module_key', 'is_system', 'color', 'icon', 'description']);
 
+        $includeVault = $this->canViewVault($request->user());
+        $directCounts = $this->computeFolderItemCounts($includeVault);
         $byParent = $folders->groupBy(fn ($f) => $f->parent_id ?? 0);
 
-        $buildTree = function ($parentId) use (&$buildTree, $byParent) {
-            return ($byParent->get($parentId) ?? collect())->map(function ($folder) use (&$buildTree) {
+        $buildTree = function ($parentId) use (&$buildTree, $byParent, $directCounts) {
+            return ($byParent->get($parentId) ?? collect())->map(function (ArchiveFolder $folder) use (&$buildTree, $directCounts) {
+                $children = $buildTree($folder->id)->values();
+                $directCount = (int) ($directCounts[$folder->id] ?? 0);
+                $totalCount = $directCount + (int) $children->sum('total_items_count');
+
                 return [
                     'id' => $folder->id,
                     'parent_id' => $folder->parent_id,
@@ -128,13 +191,27 @@ class ArchiveController extends Controller
                     'is_system' => (bool) $folder->is_system,
                     'color' => $folder->color,
                     'icon' => $folder->icon,
-                    'children' => $buildTree($folder->id)->values(),
+                    'description' => $folder->description,
+                    'direct_items_count' => $directCount,
+                    'total_items_count' => $totalCount,
+                    'items_count' => $totalCount,
+                    'children_count' => $children->count(),
+                    'children' => $children,
                 ];
             })->values();
         };
 
+        $defaultFolders = $folders
+            ->where('is_system', true)
+            ->whereNull('parent_id')
+            ->whereNotNull('module_key')
+            ->pluck('id', 'module_key')
+            ->all();
+
         return response()->json([
             'tree' => $buildTree(0),
+            'default_folders' => $defaultFolders,
+            'can_create_folders' => $this->canCreateFolders($request->user()),
         ]);
     }
 
@@ -182,7 +259,8 @@ class ArchiveController extends Controller
             }
         }
 
-        $folderCounts = $this->computeFolderItemCounts();
+        $includeVault = $this->canViewVault($request->user());
+        $totalsByFolder = $this->computeRecursiveFolderTotals($includeVault);
 
         // 1. Subfolders inside current folder (or root folders if folder_id is null)
         $foldersQuery = ArchiveFolder::query();
@@ -203,19 +281,24 @@ class ArchiveController extends Controller
             ->orderByDesc('is_system')
             ->orderBy('name')
             ->get(['id', 'parent_id', 'name', 'slug', 'module_key', 'is_system', 'color', 'icon', 'description', 'created_at'])
-            ->map(fn (ArchiveFolder $f) => [
-                'id' => $f->id,
-                'parent_id' => $f->parent_id,
-                'name' => $f->name,
-                'slug' => $f->slug,
-                'module_key' => $f->module_key,
-                'is_system' => (bool) $f->is_system,
-                'color' => $f->color,
-                'icon' => $f->icon,
-                'description' => $f->description,
-                'items_count' => $folderCounts[$f->id] ?? 0,
-                'created_at' => $f->created_at?->format('Y-m-d H:i:s'),
-            ])
+            ->map(function (ArchiveFolder $f) use ($totalsByFolder) {
+                $counts = $totalsByFolder[$f->id] ?? ['direct' => 0, 'total' => 0];
+                return [
+                    'id' => $f->id,
+                    'parent_id' => $f->parent_id,
+                    'name' => $f->name,
+                    'slug' => $f->slug,
+                    'module_key' => $f->module_key,
+                    'is_system' => (bool) $f->is_system,
+                    'color' => $f->color,
+                    'icon' => $f->icon,
+                    'description' => $f->description,
+                    'direct_items_count' => $counts['direct'],
+                    'total_items_count' => $counts['total'],
+                    'items_count' => $counts['total'],
+                    'created_at' => $f->created_at?->format('Y-m-d H:i:s'),
+                ];
+            })
             ->values();
 
         // 2. Collect archived system items
@@ -229,6 +312,10 @@ class ArchiveController extends Controller
             }
 
             foreach ($targetModules as $moduleKey) {
+                if ($moduleKey === 'client_credentials' && !$this->canViewVault($request->user())) {
+                    continue;
+                }
+
                 $meta = self::MODULE_META[$moduleKey];
                 /** @var class-string<Model> $class */
                 $class = $meta['class'];
@@ -394,7 +481,16 @@ class ArchiveController extends Controller
             'description' => ['nullable', 'string', 'max:500'],
         ]);
 
-        $baseSlug = Str::slug($validated['name']) ?: 'folder-' . Str::lower(Str::random(6));
+        $cleanName = trim($validated['name']);
+        $parentId = isset($validated['parent_id']) ? (int) $validated['parent_id'] : null;
+
+        if ($this->hasSiblingWithName($cleanName, $parentId)) {
+            return response()->json([
+                'message' => 'يوجد مجلد بنفس الاسم داخل هذا المسار بالفعل.',
+            ], 422);
+        }
+
+        $baseSlug = Str::slug($cleanName) ?: 'folder-' . Str::lower(Str::random(6));
         $slug = $baseSlug;
         $counter = 2;
         while (ArchiveFolder::where('slug', $slug)->exists()) {
@@ -403,8 +499,8 @@ class ArchiveController extends Controller
         }
 
         $folder = ArchiveFolder::create([
-            'parent_id' => $validated['parent_id'] ?? null,
-            'name' => trim($validated['name']),
+            'parent_id' => $parentId,
+            'name' => $cleanName,
             'slug' => $slug,
             'module_key' => null,
             'is_system' => false,
@@ -421,7 +517,23 @@ class ArchiveController extends Controller
 
         return response()->json([
             'message' => 'تم إنشاء المجلد بنجاح.',
-            'data' => $folder,
+            'data' => [
+                'id' => $folder->id,
+                'parent_id' => $folder->parent_id,
+                'name' => $folder->name,
+                'slug' => $folder->slug,
+                'module_key' => $folder->module_key,
+                'is_system' => false,
+                'color' => $folder->color,
+                'icon' => $folder->icon,
+                'description' => $folder->description,
+                'direct_items_count' => 0,
+                'total_items_count' => 0,
+                'items_count' => 0,
+                'children_count' => 0,
+                'children' => [],
+                'breadcrumbs' => $folder->getBreadcrumbs(),
+            ],
         ], 201);
     }
 
@@ -453,7 +565,20 @@ class ArchiveController extends Controller
             }
         }
 
-        $folder->fill(collect($validated)->only(['name', 'parent_id', 'color', 'icon', 'description'])->all());
+        $targetName = array_key_exists('name', $validated) ? trim($validated['name']) : $folder->name;
+        $targetParentId = array_key_exists('parent_id', $validated) ? ($validated['parent_id'] !== null ? (int) $validated['parent_id'] : null) : $folder->parent_id;
+
+        if ($this->hasSiblingWithName($targetName, $targetParentId, $folder->id)) {
+            return response()->json([
+                'message' => 'يوجد مجلد بنفس الاسم داخل هذا المسار بالفعل.',
+            ], 422);
+        }
+
+        $payload = collect($validated)->only(['name', 'parent_id', 'color', 'icon', 'description'])->all();
+        if (isset($payload['name'])) {
+            $payload['name'] = trim($payload['name']);
+        }
+        $folder->fill($payload);
         $folder->save();
 
         activity('Archive')
@@ -657,6 +782,12 @@ class ArchiveController extends Controller
     public function archiveItems(Request $request)
     {
         $targets = $this->validateTargetItems($request);
+        if ($this->targetsIncludeModule($targets, 'client_credentials') && !$this->canManageVault($request->user())) {
+            return response()->json([
+                'message' => 'غير مصرح لك بأرشفة حسابات خزنة العملاء؛ يتطلب صلاحية إدارة الخزنة (vault.manage).',
+            ], 403);
+        }
+
         $extra = $request->validate([
             'folder_id' => ['nullable', 'integer', 'exists:archive_folders,id'],
             'reason' => ['nullable', 'string', 'max:500'],
@@ -669,6 +800,8 @@ class ArchiveController extends Controller
         $archivedCount = 0;
         $cleanedAllocations = 0;
         $skipped = 0;
+        $warnings = [];
+        $resolvedFolderIds = [];
 
         foreach ($targets as $target) {
             $model = $this->findTargetModel($target['module_key'], $target['id']);
@@ -681,9 +814,53 @@ class ArchiveController extends Controller
                 continue;
             }
 
+            if ($model instanceof User) {
+                if ((int) $model->id === (int) $userId) {
+                    return response()->json([
+                        'message' => 'لا يمكنك أرشفة حسابك الحالي أثناء تسجيل الدخول.',
+                    ], 422);
+                }
+
+                $hasAnotherManager = User::unarchived()
+                    ->where('role', Role::MANAGER->value)
+                    ->where('id', '!=', $model->id)
+                    ->exists();
+                if ($model->isManager() && !$hasAnotherManager) {
+                    return response()->json([
+                        'message' => 'لا يمكن أرشفة آخر مدير نشط في المنظومة.',
+                    ], 422);
+                }
+            }
+
+            if ($model instanceof Department) {
+                $activeUsersCount = $model->users()->unarchived()->count();
+                $activeProjectsCount = $model->projects()->unarchived()->count();
+                if ($activeUsersCount > 0 || $activeProjectsCount > 0) {
+                    $warnings[] = "تنبيه: القسم ({$model->name}) ما زال مرتبطاً بـ {$activeUsersCount} مستخدم نشط و {$activeProjectsCount} مشروع نشط.";
+                }
+            }
+
             $res = $this->lifecycleService->archive($model, $userId, $reason, $folderId, false);
             $archivedCount++;
             $cleanedAllocations += (int) ($res['cleaned_allocations'] ?? 0);
+            if (!empty($res['folder_id'])) {
+                $resolvedFolderIds[] = (int) $res['folder_id'];
+            }
+        }
+
+        $primaryFolderId = $folderId ?? ($resolvedFolderIds[0] ?? null);
+        $folderMeta = null;
+        if ($primaryFolderId !== null) {
+            $targetFolder = ArchiveFolder::find($primaryFolderId);
+            if ($targetFolder) {
+                $folderMeta = [
+                    'id' => $targetFolder->id,
+                    'name' => $targetFolder->name,
+                    'icon' => $targetFolder->icon,
+                    'color' => $targetFolder->color,
+                    'breadcrumbs' => $targetFolder->getBreadcrumbs(),
+                ];
+            }
         }
 
         if ($archivedCount > 0) {
@@ -699,6 +876,9 @@ class ArchiveController extends Controller
             'archived_count' => $archivedCount,
             'skipped_count' => $skipped,
             'cleaned_allocations' => $cleanedAllocations,
+            'folder_id' => $primaryFolderId,
+            'folder' => $folderMeta,
+            'warnings' => $warnings,
         ]);
     }
 
@@ -708,6 +888,11 @@ class ArchiveController extends Controller
     public function restoreItems(Request $request)
     {
         $targets = $this->validateTargetItems($request);
+        if ($this->targetsIncludeModule($targets, 'client_credentials') && !$this->canManageVault($request->user())) {
+            return response()->json([
+                'message' => 'غير مصرح لك باستعادة حسابات خزنة العملاء؛ يتطلب صلاحية إدارة الخزنة (vault.manage).',
+            ], 403);
+        }
 
         $restoredCount = 0;
         $skipped = 0;
@@ -859,7 +1044,7 @@ class ArchiveController extends Controller
         return $class::find($id);
     }
 
-    private function computeFolderItemCounts(): array
+    private function computeFolderItemCounts(bool $includeVault = true): array
     {
         $counts = [];
 
@@ -872,7 +1057,10 @@ class ArchiveController extends Controller
             }
         };
 
-        foreach (self::MODULE_META as $meta) {
+        foreach (self::MODULE_META as $moduleKey => $meta) {
+            if ($moduleKey === 'client_credentials' && !$includeVault) {
+                continue;
+            }
             /** @var class-string<Model> $class */
             $class = $meta['class'];
             $rows = $class::archived()
@@ -892,11 +1080,70 @@ class ArchiveController extends Controller
         return $counts;
     }
 
+    /**
+     * Compute both direct and recursive (including descendant subfolders) item counts per folder ID.
+     *
+     * @return array<int, array{direct: int, total: int}>
+     */
+    private function computeRecursiveFolderTotals(bool $includeVault = true): array
+    {
+        $directCounts = $this->computeFolderItemCounts($includeVault);
+        $folders = ArchiveFolder::get(['id', 'parent_id']);
+        $childrenByParent = $folders->groupBy(fn ($f) => $f->parent_id ?? 0);
+
+        $memo = [];
+        $calcTotal = function (int $folderId, array $visiting = []) use (&$calcTotal, &$memo, $childrenByParent, $directCounts): int {
+            if (isset($memo[$folderId])) {
+                return $memo[$folderId];
+            }
+            if (in_array($folderId, $visiting, true)) {
+                return 0;
+            }
+            $visiting[] = $folderId;
+            $sum = (int) ($directCounts[$folderId] ?? 0);
+            foreach ($childrenByParent->get($folderId) ?? [] as $child) {
+                $sum += $calcTotal((int) $child->id, $visiting);
+            }
+            return $memo[$folderId] = $sum;
+        };
+
+        $totals = [];
+        foreach ($folders as $f) {
+            $fid = (int) $f->id;
+            $totals[$fid] = [
+                'direct' => (int) ($directCounts[$fid] ?? 0),
+                'total' => $calcTotal($fid),
+            ];
+        }
+
+        return $totals;
+    }
+
+    private function hasSiblingWithName(string $name, ?int $parentId, ?int $ignoreFolderId = null): bool
+    {
+        $normalized = mb_strtolower(trim($name));
+        $siblings = ArchiveFolder::query()
+            ->when($parentId === null, fn ($q) => $q->whereNull('parent_id'), fn ($q) => $q->where('parent_id', $parentId))
+            ->when($ignoreFolderId !== null, fn ($q) => $q->where('id', '!=', $ignoreFolderId))
+            ->get(['id', 'name']);
+
+        return $siblings->contains(fn (ArchiveFolder $s) => mb_strtolower(trim($s->name)) === $normalized);
+    }
+
+    private function canCreateFolders(?User $user): bool
+    {
+        if (!$user) {
+            return false;
+        }
+        return $user->isManager() || $user->hasPermission('archive.vault');
+    }
+
     private function serializeSystemItem(Model $item, string $moduleKey): array
     {
         $title = "عنصر #{$item->id}";
         $subtitle = '';
-        $status = (string) ($item->status ?? '');
+        $rawStatus = $item->status ?? '';
+        $status = $rawStatus instanceof \BackedEnum ? (string) $rawStatus->value : (string) $rawStatus;
         $statusLabel = $status;
         $refDate = null;
         $openRoute = '/';
@@ -946,6 +1193,87 @@ class ArchiveController extends Controller
             $statusLabel = $qtStatusMap[$status] ?? $status;
             $refDate = $item->deadline?->format('Y-m-d');
             $openRoute = "/quick-tasks?task_id={$item->id}";
+        } elseif ($item instanceof Client) {
+            $clientName = $item->name;
+            $title = $item->name ?: "عميل #{$item->id}";
+            $firstPhone = is_array($item->phones) ? ($item->phones[0] ?? null) : null;
+            $firstEmail = is_array($item->emails) ? ($item->emails[0] ?? null) : null;
+            $subtitle = implode(' • ', array_filter([
+                $item->salesRep?->name ? "المبيعات: {$item->salesRep->name}" : null,
+                $firstPhone,
+                $firstEmail,
+            ]));
+            $status = 'archived';
+            $statusLabel = 'عميل مؤرشف';
+            $refDate = $item->created_at?->format('Y-m-d');
+            $openRoute = "/clients?client_id={$item->id}";
+        } elseif ($item instanceof ClientCredential) {
+            $clientName = $item->client?->name;
+            $platform = $item->platform ?: 'منصة';
+            $title = $clientName ? "{$platform} — {$clientName}" : $platform;
+            $subtitle = implode(' • ', array_filter([
+                $clientName ? "العميل: {$clientName}" : null,
+                $item->login_url,
+            ]));
+            $status = 'archived';
+            $statusLabel = 'حساب خزنة مؤرشف';
+            $refDate = $item->created_at?->format('Y-m-d');
+            $openRoute = "/client-vault?client_id={$item->client_id}";
+        } elseif ($item instanceof Quotation) {
+            $clientName = $item->client?->name ?: $item->client_name ?: $item->client_company;
+            $docLabel = ($item->document_type?->value ?? (string) $item->document_type) === 'invoice' ? 'فاتورة' : 'عرض سعر';
+            $title = trim(($item->quotation_number ? "{$item->quotation_number} — " : '') . ($item->title ?: $docLabel));
+            $subtitle = implode(' • ', array_filter([
+                $clientName,
+                $item->total_amount !== null ? "{$item->total_amount} {$item->currency}" : null,
+            ]));
+            $statusLabel = (is_object($item->status) && method_exists($item->status, 'label'))
+                ? $item->status->label()
+                : $status;
+            $refDate = $item->issue_date ? Carbon::parse($item->issue_date)->format('Y-m-d') : null;
+            $openRoute = "/pricing?tab=quotations&quotation_id={$item->id}";
+        } elseif ($item instanceof PricingService) {
+            $title = trim(($item->code ? "[{$item->code}] " : '') . ($item->name ?: "خدمة #{$item->id}"));
+            $subtitle = implode(' • ', array_filter([
+                $item->category?->name,
+                $item->unit_price !== null ? "{$item->unit_price} {$item->currency}" : null,
+            ]));
+            $status = $item->is_active ? 'active' : 'inactive';
+            $statusLabel = $item->is_active ? 'مفعل (مؤرشف)' : 'متوقف';
+            $refDate = $item->created_at?->format('Y-m-d');
+            $openRoute = "/pricing?tab=catalog&service_id={$item->id}";
+        } elseif ($item instanceof Subscription) {
+            $title = $item->name ?: "اشتراك #{$item->id}";
+            $subtitle = implode(' • ', array_filter([
+                $item->provider_name,
+                $item->domain_or_identifier,
+                $item->amount !== null ? "{$item->amount} {$item->currency}" : null,
+            ]));
+            $statusLabel = (is_object($item->status) && method_exists($item->status, 'label'))
+                ? $item->status->label()
+                : $status;
+            $refDate = $item->next_expiry_date ? Carbon::parse($item->next_expiry_date)->format('Y-m-d') : null;
+            $openRoute = "/subscriptions?subscription_id={$item->id}";
+        } elseif ($item instanceof Department) {
+            $title = $item->name ?: "قسم #{$item->id}";
+            $subtitle = $item->description ? Str::limit($item->description, 80) : 'قسم تنظيمي';
+            $status = 'archived';
+            $statusLabel = 'قسم مؤرشف';
+            $refDate = $item->created_at?->format('Y-m-d');
+            $openRoute = "/departments?department_id={$item->id}";
+        } elseif ($item instanceof User) {
+            $title = $item->name ?: "مستخدم #{$item->id}";
+            $deptNames = $item->departments?->pluck('name')->filter()->implode('، ');
+            $subtitle = implode(' • ', array_filter([
+                $item->job_title,
+                $deptNames ?: null,
+                $item->email,
+            ]));
+            $roleValue = is_object($item->role) ? ($item->role->value ?? '') : (string) ($item->role ?? '');
+            $status = $roleValue ?: 'employee';
+            $statusLabel = $roleValue === 'manager' ? 'مدير مؤرشف' : 'موظف مؤرشف';
+            $refDate = $item->hire_date ? Carbon::parse($item->hire_date)->format('Y-m-d') : $item->created_at?->format('Y-m-d');
+            $openRoute = "/users?user_id={$item->id}";
         }
 
         return [
@@ -1053,5 +1381,34 @@ class ArchiveController extends Controller
         } catch (\Throwable) {
             return (int) date('n');
         }
+    }
+
+    private function canViewVault(?User $user): bool
+    {
+        if (!$user) {
+            return false;
+        }
+
+        return $user->isManager() || $user->hasAnyPermission(['vault.view', 'vault.manage']);
+    }
+
+    private function canManageVault(?User $user): bool
+    {
+        if (!$user) {
+            return false;
+        }
+
+        return $user->isManager() || $user->hasPermission('vault.manage');
+    }
+
+    private function targetsIncludeModule(array $targets, string $moduleKey): bool
+    {
+        foreach ($targets as $target) {
+            if (($target['module_key'] ?? '') === $moduleKey) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

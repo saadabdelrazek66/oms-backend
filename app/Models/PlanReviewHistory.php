@@ -2,7 +2,9 @@
 
 namespace App\Models;
 
+use App\Services\ActivityLogHelper;
 use Illuminate\Database\Eloquent\Model;
+use Spatie\Activitylog\Contracts\Activity;
 use Spatie\Activitylog\LogOptions;
 use Spatie\Activitylog\Traits\LogsActivity;
 
@@ -26,7 +28,29 @@ class PlanReviewHistory extends Model
         return LogOptions::defaults()
             ->logFillable()->logOnlyDirty()->dontSubmitEmptyLogs()
             ->useLogName('PlanReviewHistory')
-            ->setDescriptionForEvent(fn(string $eventName) => "قام المستخدم بـ {$eventName} سجل مراجعة الخطة");
+            ->setDescriptionForEvent(fn (string $eventName) => 'تم ' . ActivityLogHelper::eventActionArabic($eventName) . ' سجل مراجعة الخطة');
+    }
+
+    public function tapActivity(Activity $activity, string $eventName): void
+    {
+        $plan = $this->content_plan_id
+            ? ContentPlan::withTrashed()->with('client:id,name')->find($this->content_plan_id, ['id', 'name', 'client_id'])
+            : null;
+
+        ActivityLogHelper::tapStandardEntity(
+            $activity,
+            $eventName,
+            'مراجعة خطة المحتوى',
+            $this->id,
+            $plan?->name,
+            array_filter([
+                'plan_id' => $plan?->id ?? $this->content_plan_id,
+                'plan_name' => $plan?->name,
+                'client_name' => $plan?->client?->name,
+                'review_action' => $this->action,
+            ], static fn ($v) => $v !== null && $v !== ''),
+            self::class
+        );
     }
 
     // الخطة المرتبطة

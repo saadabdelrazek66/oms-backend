@@ -31,6 +31,7 @@ class UpdateAttendancePolicyRequest extends FormRequest
             'auto_approve_first_device',
             'require_webauthn_for_remote',
             'remote_presence_checks_enabled',
+            'checkout_reminder_enabled',
         ] as $boolField) {
             if ($this->has($boolField)) {
                 $updates[$boolField] = filter_var($this->input($boolField), FILTER_VALIDATE_BOOLEAN);
@@ -87,6 +88,19 @@ class UpdateAttendancePolicyRequest extends FormRequest
                 'max:' . ($limits['max_presence_timeout_minutes'] ?? 60),
             ],
             'auto_close_incomplete_after_hours' => ['sometimes', 'integer', 'min:6', 'max:48'],
+            'monthly_forgot_checkout_allowance' => [
+                'sometimes',
+                'integer',
+                'min:0',
+                'max:' . ($limits['max_forgot_checkout_allowance'] ?? 10),
+            ],
+            'checkout_reminder_enabled' => ['sometimes', 'boolean'],
+            'checkout_reminder_delay_minutes' => [
+                'sometimes',
+                'integer',
+                'min:' . ($limits['min_checkout_reminder_delay_minutes'] ?? 5),
+                'max:' . ($limits['max_checkout_reminder_delay_minutes'] ?? 180),
+            ],
         ];
     }
 
@@ -179,6 +193,10 @@ class UpdateAttendancePolicyRequest extends FormRequest
             'presence_check_timeout_minutes.max' => 'مهلة الرد يجب ألا تتجاوز :max دقيقة.',
             'auto_close_incomplete_after_hours.min' => 'مدة الإغلاق التلقائي يجب ألا تقل عن 6 ساعات.',
             'auto_close_incomplete_after_hours.max' => 'مدة الإغلاق التلقائي يجب ألا تتجاوز 48 ساعة.',
+            'monthly_forgot_checkout_allowance.min' => 'رصيد السماح الشهري لنسيان الانصراف لا يمكن أن يكون سالباً.',
+            'monthly_forgot_checkout_allowance.max' => 'رصيد السماح الشهري لنسيان الانصراف يجب ألا يتجاوز :max مرات.',
+            'checkout_reminder_delay_minutes.min' => 'مهلة التذكير بالانصراف يجب ألا تقل عن :min دقائق.',
+            'checkout_reminder_delay_minutes.max' => 'مهلة التذكير بالانصراف يجب ألا تتجاوز :max دقيقة.',
         ];
     }
 }

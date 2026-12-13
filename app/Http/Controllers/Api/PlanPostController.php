@@ -588,9 +588,6 @@ class PlanPostController extends Controller
         if ($hoursOrTypeChanged && $newDesignerId) {
             $workloadService->reconcileEstimatedHours('plan_post', $post->id, (int) $newDesignerId, $workloadService->getPostEstimatedHours($post));
         }
-        if ($shouldNotifyDelivery || $shouldNotifyPublish || $post->final_delivered_at) {
-            $workloadService->cleanupCompletedTaskShiftState('plan_post', $post->id);
-        }
 
         // --- 6.2. محرك الترحيل التلقائي للطوارئ والإرجاع الذكي الشامل ---
         $displacedItems = [];
@@ -746,6 +743,11 @@ class PlanPostController extends Controller
                 'url' => $planUrl,
                 'icon' => 'rocket'
             ]));
+        }
+
+        // تنظيف حالة التشفيت بعد توليد الإشعارات لضمان ظهور الموعد الفعلي المرحّل في رسائل التسليم
+        if ($shouldNotifyDelivery || $shouldNotifyPublish || $post->final_delivered_at) {
+            $workloadService->cleanupCompletedTaskShiftState('plan_post', $post->id);
         }
 
         return response()->json([
@@ -1138,12 +1140,14 @@ class PlanPostController extends Controller
 
         $lastRejection = '';
         $reviewerName = auth()->user()?->name ?? 'المراجع';
-        if (is_array($post->manager_rejection_history) && count($post->manager_rejection_history) > 0) {
-            $lastItem = end($post->manager_rejection_history);
+        $managerHistory = is_array($post->manager_rejection_history) ? $post->manager_rejection_history : [];
+        $reviewerHistory = is_array($post->rejection_history) ? $post->rejection_history : [];
+        if (count($managerHistory) > 0) {
+            $lastItem = end($managerHistory);
             $lastRejection = is_array($lastItem) ? ($lastItem['reason'] ?? $lastItem['note'] ?? '') : (string)$lastItem;
             $reviewerName = is_array($lastItem) ? ($lastItem['reviewer_name'] ?? 'المدير') : 'المدير';
-        } elseif (is_array($post->rejection_history) && count($post->rejection_history) > 0) {
-            $lastItem = end($post->rejection_history);
+        } elseif (count($reviewerHistory) > 0) {
+            $lastItem = end($reviewerHistory);
             $lastRejection = is_array($lastItem) ? ($lastItem['reason'] ?? $lastItem['note'] ?? '') : (string)$lastItem;
             $reviewerName = is_array($lastItem) ? ($lastItem['reviewer_name'] ?? 'المراجع') : 'المراجع';
         }
@@ -1151,6 +1155,20 @@ class PlanPostController extends Controller
         $deliveryLinks = $post->delivery_links ?: ($post->reference_link ?: 'غير محدد');
         $planId = $post->content_plan_id ?? ($post->contentPlan ? $post->contentPlan->id : null);
         $planUrl = $planId ? url("/plan-board/{$planId}") : url("/content-plans");
+
+        $completedAt = in_array($event, ['delivered', 'resubmitted', 'department_approved', 'manager_approved'], true)
+            ? ($post->delivered_at ?? now())
+            : null;
+        $rawDeadline = $post->deadline ?? $post->target_date;
+        $timeData = app(\App\Services\NotificationDeadlineFormatter::class)->forDeadline($rawDeadline, [
+            'source_type' => 'plan_post',
+            'source_id' => $post->id,
+            'user' => $designer,
+            'original_deadline' => $post->original_deadline,
+            'is_displaced' => (bool)$post->is_displaced,
+            'displaced_reason' => $post->displaced_reason,
+            'completed_at' => $completedAt,
+        ]);
 
         return array_merge([
             // أسماء المنفذ والمصمم
@@ -1163,12 +1181,17 @@ class PlanPostController extends Controller
             'reviewer_name' => $reviewerName,
             'manager_name' => auth()->user()?->name ?? 'المدير',
 
-            // بيانات الخطة والمنشور
+            // بيانات الخطة والمنشور والوقت
             'client_name' => $clientName,
             'plan_name' => $planName,
             'post_type' => $postType,
             'target_date' => $plannedDateStr,
             'planned_date' => $plannedDateStr,
+            'deadline' => $timeData['deadline'],
+            'time_remaining' => $timeData['time_remaining'],
+            'deadline_status' => $timeData['deadline_status'],
+            'shift_note' => $timeData['shift_note'],
+            'sent_at' => $timeData['sent_at'],
 
             // الروابط
             'delivery_links' => $deliveryLinks,
@@ -1244,7 +1267,11 @@ class PlanPostController extends Controller
         $postContext = "\n\n📌 *تفاصيل المنشور:*\n";
         $postContext .= "▪️ الخطة: {$planName}\n";
         $postContext .= "▪️ النوع: {$postType}\n";
-        $postContext .= "▪️ الموعد المخطط: {$plannedDateStr}\n\n";
+        $postContext .= "▪️ الموعد المخطط: {$plannedDateStr}\n";
+        if (($templateData['deadline'] ?? 'غير محدد') !== 'غير محدد') {
+            $postContext .= "▪️ الديدلاين: {$templateData['deadline']} ({$templateData['time_remaining']})\n";
+        }
+        $postContext .= "\n";
 
         // 2. صياغة الرسالة وتحديد المستلمين بناءً على الحدث
         switch ($event) {

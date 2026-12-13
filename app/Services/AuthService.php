@@ -10,11 +10,16 @@ class AuthService
 {
     public function login(array $credentials, bool $remember = false)
     {
-        if (!auth()->attempt($credentials)) {
+        if (!auth('web')->attempt($credentials)) {
             abort(401, 'البريد الإلكتروني أو كلمة المرور غير صحيحة.');
         }
 
-        $user = auth()->user();
+        $user = auth('web')->user();
+        if ($user && method_exists($user, 'isArchived') && $user->isArchived()) {
+            auth('web')->logout();
+            abort(403, 'هذا الحساب مؤرشف ولا يمكنه تسجيل الدخول. يرجى مراجعة الإدارة.');
+        }
+
         $user->append('permission_codes');
 
         activity('Auth')

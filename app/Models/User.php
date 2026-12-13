@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Models\Permission;
+use App\Services\ActivityLogHelper;
 use App\Services\CatalogCache;
 use App\Services\PermissionPresetService;
 
@@ -16,6 +17,8 @@ use Illuminate\Notifications\Notifiable;
 use Laravel\Sanctum\HasApiTokens;
 use App\Enums\Role;
 use App\Enums\WorkType;
+use App\Traits\Archivable;
+use Spatie\Activitylog\Contracts\Activity;
 use Spatie\Activitylog\LogOptions;
 use Spatie\Activitylog\Traits\LogsActivity;
 use Illuminate\Database\Eloquent\SoftDeletes;
@@ -27,7 +30,7 @@ use Illuminate\Database\Eloquent\SoftDeletes;
 class User extends Authenticatable
 {
     /** @use HasFactory<UserFactory> */
-    use HasFactory, Notifiable, HasApiTokens, LogsActivity, SoftDeletes;
+    use HasFactory, Notifiable, HasApiTokens, LogsActivity, SoftDeletes, Archivable;
 
     /**
      * Get the attributes that should be cast.
@@ -59,7 +62,20 @@ class User extends Authenticatable
         return LogOptions::defaults()
             ->logFillable()->logOnlyDirty()->dontSubmitEmptyLogs()
             ->useLogName('User')
-            ->setDescriptionForEvent(fn(string $eventName) => "قام المستخدم بـ {$eventName} بيانات الموظف");
+            ->setDescriptionForEvent(fn (string $eventName) => 'تم ' . ActivityLogHelper::eventActionArabic($eventName) . ' بيانات الموظف');
+    }
+
+    public function tapActivity(Activity $activity, string $eventName): void
+    {
+        ActivityLogHelper::tapStandardEntity(
+            $activity,
+            $eventName,
+            'بيانات الموظف',
+            $this->id,
+            $this->name,
+            ['user_id' => $this->id],
+            self::class
+        );
     }
 
     public function hasRole(Role $role): bool

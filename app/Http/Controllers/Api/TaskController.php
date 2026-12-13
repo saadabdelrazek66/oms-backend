@@ -146,7 +146,8 @@ class TaskController extends Controller
                         $templateData = $this->getProjectTaskTemplateData($task, $user->name, $assignee->name);
                         $title = $tplService->renderTitle($tplKey, $templateData) ?? 'مهمة مشروع جديدة 📌';
                         $projectName = $task->project?->name ?? 'المشروع';
-                        $body = "تم إسناد مهمة جديدة لك: \"{$task->title}\" في مشروع {$projectName}.";
+                        $body = $tplService->render($tplKey, $templateData, false)
+                            ?? "تم إسناد مهمة جديدة لك: \"{$task->title}\" في مشروع {$projectName}.";
 
                         \Illuminate\Support\Facades\Notification::send($assignee, new \App\Modules\Notifications\Notifications\SystemNotification([
                             'title' => $title,
@@ -385,7 +386,17 @@ class TaskController extends Controller
 
         $assigneeName = $employeeName ?? $task->assignee?->name ?? 'الزميل';
         $creatorName = $managerName ?? $task->creator?->name ?? auth()->user()?->name ?? 'المدير';
-        $dueDateFormatted = $task->due_date ? (string)$task->due_date : 'غير محدد';
+        $completedAt = $task->status === 'completed' ? ($task->completed_at ?? $task->updated_at ?? now()) : null;
+        $timeData = app(\App\Services\NotificationDeadlineFormatter::class)->forDeadline($task->due_date, [
+            'source_type' => 'task',
+            'source_id' => $task->id,
+            'user' => $task->assignee,
+            'original_deadline' => $task->original_due_date,
+            'is_displaced' => (bool)$task->is_displaced,
+            'displaced_reason' => $task->displaced_reason,
+            'completed_at' => $completedAt,
+        ]);
+
         $projectName = $task->project?->name ?? 'المشروع';
         $statusText = match ($task->status) {
             'todo' => 'قيد الانتظار',
@@ -396,21 +407,25 @@ class TaskController extends Controller
             default => (string)$task->status ?: 'غير محددة'
         };
 
-        return [
+        return array_merge([
             // المفاتيح الأصلية
             'task_title' => $task->title,
             'project_name' => $projectName,
             'status' => $statusText,
-            'due_date' => $dueDateFormatted,
+            'due_date' => $timeData['deadline'],
             // أسماء بديلة لتوافق كامل مع أي قالب يعدله المدير
-            'deadline' => $dueDateFormatted,
+            'deadline' => $timeData['deadline'],
+            'time_remaining' => $timeData['time_remaining'],
+            'deadline_status' => $timeData['deadline_status'],
+            'shift_note' => $timeData['shift_note'],
+            'sent_at' => $timeData['sent_at'],
             'assignee_name' => $assigneeName,
             'employee_name' => $assigneeName,
             'user_name' => $assigneeName,
             'creator_name' => $creatorName,
             'manager_name' => $creatorName,
             'link' => url("/projects/{$task->project_id}"),
-        ];
+        ]);
     }
 
     private function resolveTaskManager(Task $task)

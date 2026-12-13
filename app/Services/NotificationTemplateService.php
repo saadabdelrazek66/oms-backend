@@ -173,12 +173,16 @@ class NotificationTemplateService
 
         try {
             $rawBody = $template->effective_body;
+            $mergedData = $this->withTimeDefaults($data);
 
             // استبدال المتغيرات بصيغة {placeholder_key}
-            $rendered = preg_replace_callback('/\{([a-zA-Z0-9_]+)\}/', function ($matches) use ($data) {
+            $rendered = preg_replace_callback('/\{([a-zA-Z0-9_]+)\}/', function ($matches) use ($mergedData) {
                 $placeholderKey = $matches[1];
-                return array_key_exists($placeholderKey, $data) ? (string)$data[$placeholderKey] : '';
+                return array_key_exists($placeholderKey, $mergedData) ? (string)$mergedData[$placeholderKey] : '';
             }, $rawBody);
+
+            // تنظيف الأسطر الفارغة الزائدة عند اختفاء متغيرات اختيارية مثل {shift_note}
+            $rendered = preg_replace("/\n{3,}/", "\n\n", (string)$rendered);
 
             // إضافة تذييل واتساب الموحد إذا تم طلبه وكان مفعل في إعدادات النظام
             if ($withFooter) {
@@ -218,9 +222,11 @@ class NotificationTemplateService
             return null;
         }
 
-        return trim(preg_replace_callback('/\{([a-zA-Z0-9_]+)\}/', function ($matches) use ($data) {
+        $mergedData = $this->withTimeDefaults($data);
+
+        return trim(preg_replace_callback('/\{([a-zA-Z0-9_]+)\}/', function ($matches) use ($mergedData) {
             $placeholderKey = $matches[1];
-            return array_key_exists($placeholderKey, $data) ? (string)$data[$placeholderKey] : '';
+            return array_key_exists($placeholderKey, $mergedData) ? (string)$mergedData[$placeholderKey] : '';
         }, $rawTitle));
     }
 
@@ -230,10 +236,12 @@ class NotificationTemplateService
     protected function renderFallback(NotificationTemplate $template, array $data, bool $withFooter): string
     {
         $raw = $template->default_body ?? '';
-        $rendered = preg_replace_callback('/\{([a-zA-Z0-9_]+)\}/', function ($matches) use ($data) {
+        $mergedData = $this->withTimeDefaults($data);
+        $rendered = preg_replace_callback('/\{([a-zA-Z0-9_]+)\}/', function ($matches) use ($mergedData) {
             $k = $matches[1];
-            return array_key_exists($k, $data) ? (string)$data[$k] : '';
+            return array_key_exists($k, $mergedData) ? (string)$mergedData[$k] : '';
         }, $raw);
+        $rendered = preg_replace("/\n{3,}/", "\n\n", (string)$rendered);
 
         if ($withFooter) {
             $footerEnabled = SettingService::get('whatsapp_custom_footer_enabled', false);
@@ -244,6 +252,14 @@ class NotificationTemplateService
         }
 
         return trim($rendered);
+    }
+
+    private function withTimeDefaults(array $data): array
+    {
+        if (!array_key_exists('sent_at', $data)) {
+            $data['sent_at'] = NotificationDeadlineFormatter::formatClockLabel(now());
+        }
+        return $data;
     }
 
     /**

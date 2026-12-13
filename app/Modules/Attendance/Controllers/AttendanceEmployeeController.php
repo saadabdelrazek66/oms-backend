@@ -11,6 +11,7 @@ use App\Modules\Attendance\Models\AttendanceRecord;
 use App\Modules\Attendance\Requests\CheckInRequest;
 use App\Modules\Attendance\Requests\HeartbeatRequest;
 use App\Modules\Attendance\Requests\RespondPresenceCheckRequest;
+use App\Modules\Attendance\Requests\SubmitCheckoutRegularizationRequest;
 use App\Modules\Attendance\Services\AttendanceClockService;
 use App\Modules\Attendance\Services\AttendanceDeviceService;
 use App\Modules\Attendance\Services\AttendancePresenceService;
@@ -67,6 +68,25 @@ class AttendanceEmployeeController extends Controller
         ]);
 
         return $this->successResponse(['record' => $record], 'تم تسجيل الانصراف بنجاح.');
+    }
+
+    public function submitRegularization(SubmitCheckoutRegularizationRequest $request, int $id): JsonResponse
+    {
+        $validated = $request->validated();
+        $record = AttendanceRecord::with(['breaks', 'presenceChecks'])->findOrFail($id);
+
+        $result = $this->clockService->submitRegularization(
+            $request->user(),
+            $record,
+            Carbon::parse((string) $validated['requested_check_out_at']),
+            (string) $validated['regularization_reason']
+        );
+
+        $message = $result['auto_approved']
+            ? 'تم اعتماد تسوية الانصراف تلقائياً ضمن رصيد السماح الشهري.'
+            : 'تم إرسال طلب تسوية الانصراف للإدارة بانتظار المراجعة.';
+
+        return $this->successResponse($result, $message);
     }
 
     public function startBreak(Request $request): JsonResponse

@@ -118,6 +118,7 @@ class PricingPriceAdjustmentService
     protected function resolveTargetServices(array $data, bool $lockForUpdate): Collection
     {
         $query = PricingService::query()
+            ->unarchived()
             ->with('category:id,name')
             ->ordered();
 

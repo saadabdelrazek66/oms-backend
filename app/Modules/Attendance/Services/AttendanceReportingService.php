@@ -5,6 +5,7 @@ namespace App\Modules\Attendance\Services;
 use App\Enums\WorkType;
 use App\Models\User;
 use App\Modules\Attendance\Enums\AttendanceStatus;
+use App\Modules\Attendance\Enums\FraudFlagType;
 use App\Modules\Attendance\Models\AttendanceRecord;
 use App\Modules\Leaves\Enums\LeaveDeductionSource;
 use App\Modules\Leaves\Enums\LeaveRequestStatus;
@@ -39,6 +40,10 @@ class AttendanceReportingService
         $holidays = $this->leaveCalculatorService->resolveHolidaysInRange($monthStart, $monthEnd);
 
         $usersQuery = User::query()
+            ->where(function ($q) use ($monthStart) {
+                $q->whereNull('users.archived_at')
+                    ->orWhere('users.archived_at', '>', $monthStart);
+            })
             ->with('departments:id,name,weekend_days')
             ->where(function ($q) use ($userId) {
                 $q->whereIn('work_type', [WorkType::ONSITE->value, WorkType::REMOTE->value]);
@@ -62,7 +67,10 @@ class AttendanceReportingService
         $recordsByUser = AttendanceRecord::query()
             ->whereIn('user_id', $userIds)
             ->whereBetween('work_date', [$monthStart->toDateString(), $monthEnd->toDateString()])
-            ->with(['fraudFlags' => fn ($q) => $q->where('is_resolved', false)])
+            ->with([
+                'fraudFlags' => fn ($q) => $q->where('is_resolved', false)
+                    ->where('flag_type', '!=', FraudFlagType::IDLE_TIMEOUT->value),
+            ])
             ->get()
             ->groupBy('user_id');
 
@@ -150,15 +158,24 @@ class AttendanceReportingService
             ))->count();
 
             $lateDays = $empRecords->where('late_minutes', '>', 0)->count();
-            $incompleteDays = $empRecords->filter(
-                fn (AttendanceRecord $r) => $r->status === AttendanceStatus::INCOMPLETE
-            )->count();
+            $todayStr = $now->toDateString();
+            $incompleteDays = $empRecords->filter(function (AttendanceRecord $r) use ($todayStr) {
+                if ($r->status === AttendanceStatus::INCOMPLETE) {
+                    return true;
+                }
+
+                return $r->check_in_at !== null
+                    && $r->check_out_at === null
+                    && $r->resolved_at === null
+                    && $r->work_date
+                    && $r->work_date->toDateString() < $todayStr;
+            })->count();
 
             $totalLateMinutes = (int) $empRecords->sum('late_minutes');
             $totalWorkedMinutes = (int) $empRecords->sum('worked_minutes');
             $totalWorkedHours = round($totalWorkedMinutes / 60, 2);
             $totalBreakMinutes = (int) $empRecords->sum('break_minutes');
-            $totalIdleMinutes = (int) $empRecords->sum('idle_minutes');
+            $totalIdleMinutes = 0;
             $unresolvedFlagsCount = (int) $empRecords->sum(fn (AttendanceRecord $r) => $r->fraudFlags->count());
 
             $scoredRecords = $empRecords->whereNotNull('check_in_at');

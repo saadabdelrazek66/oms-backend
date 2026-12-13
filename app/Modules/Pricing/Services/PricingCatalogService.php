@@ -113,6 +113,7 @@ class PricingCatalogService
         ];
 
         $query = PricingService::query()
+            ->unarchived()
             ->select($selectColumns)
             ->with([
                 'category:id,name,color',
@@ -150,6 +151,7 @@ class PricingCatalogService
         $paginator = $query->paginate($perPage);
 
         $stats = PricingService::query()
+            ->unarchived()
             ->selectRaw('COUNT(*) as total_count, SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) as active_count')
             ->first();
 

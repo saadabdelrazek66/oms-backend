@@ -17,7 +17,12 @@ use Illuminate\Support\Facades\Route;
 //Test Update
 
 Route::get('/user', function (Request $request) {
-    return $request->user()->append('permission_codes');
+    $user = $request->user();
+    if ($user && method_exists($user, 'isArchived') && $user->isArchived()) {
+        return response()->json(['message' => 'هذا الحساب مؤرشف ولا يمكنه الوصول للنظام.'], 403);
+    }
+
+    return $user->append('permission_codes');
 })->middleware('auth:sanctum');
 
 // 🛡️ مستوى المصادقة: 5 طلبات في الدقيقة لمنع التخمين العشوائي للباسورد
@@ -201,7 +206,7 @@ Route::middleware(['auth:sanctum'])->group(function () {
     // 🗄️ الأرشيف المركزي (Archive Drive)
     Route::prefix('archive')->group(function () {
         Route::get('/stats', [ArchiveController::class, 'stats'])->middleware('permission:archive.view');
-        Route::get('/tree', [ArchiveController::class, 'tree'])->middleware('permission:archive.view');
+        Route::get('/tree', [ArchiveController::class, 'tree'])->middleware('permission:archive.view,archive.manage');
         Route::get('/browse', [ArchiveController::class, 'browse'])->middleware('permission:archive.view');
         Route::get('/external-items/{item}/download', [ArchiveController::class, 'downloadExternalItem'])->middleware('permission:archive.view');
 

@@ -38,6 +38,7 @@ class SubscriptionController extends Controller
     public function meta(): JsonResponse
     {
         $users = User::query()
+            ->unarchived()
             ->select(['id', 'name', 'email', 'role', 'job_title'])
             ->orderBy('name')
             ->get();

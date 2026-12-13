@@ -88,19 +88,22 @@ class AutoDuplicatePlans extends Command
                         try {
                             $plan->load('client');
                             $tplService = app(\App\Services\NotificationTemplateService::class);
-                            $title = $tplService->renderTitle('plan_auto_renewal', [
-                                'client_name' => $plan->client?->name ?? '',
-                                'new_plan_name' => $newPlan->name ?? '',
-                                'start_date' => $newPlan->start_date ? (is_string($newPlan->start_date) ? $newPlan->start_date : $newPlan->start_date->format('Y-m-d')) : '',
-                                'delivery_date' => $newPlan->planned_delivery_date ? (is_string($newPlan->planned_delivery_date) ? $newPlan->planned_delivery_date : $newPlan->planned_delivery_date->format('Y-m-d')) : '',
-                            ]) ?? 'تجديد تلقائي لخطة المحتوى 🔄';
+                            $formatter = app(\App\Services\NotificationDeadlineFormatter::class);
+                            $stageDeadline = $newPlan->planned_delivery_date ?? $newPlan->planned_initial_delivery_date;
+                            $timeData = $formatter->forDeadline($stageDeadline);
 
-                            $body = $tplService->render('plan_auto_renewal', [
+                            $tplData = array_merge([
                                 'client_name' => $plan->client?->name ?? '',
+                                'plan_name' => $newPlan->name ?? '',
                                 'new_plan_name' => $newPlan->name ?? '',
                                 'start_date' => $newPlan->start_date ? (is_string($newPlan->start_date) ? $newPlan->start_date : $newPlan->start_date->format('Y-m-d')) : '',
                                 'delivery_date' => $newPlan->planned_delivery_date ? (is_string($newPlan->planned_delivery_date) ? $newPlan->planned_delivery_date : $newPlan->planned_delivery_date->format('Y-m-d')) : '',
-                            ], false);
+                                'link' => url("/plan-board/{$newPlan->id}"),
+                            ], $timeData);
+
+                            $title = $tplService->renderTitle('plan_auto_renewal', $tplData) ?? 'تجديد تلقائي لخطة المحتوى 🔄';
+
+                            $body = $tplService->render('plan_auto_renewal', $tplData, false);
 
                             if ($body) {
                                 \Illuminate\Support\Facades\Notification::send($newPlan->users, new \App\Modules\Notifications\Notifications\SystemNotification([

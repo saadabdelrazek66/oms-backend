@@ -8,7 +8,9 @@ use App\Modules\Attendance\Enums\AttendanceStatus;
 use App\Modules\Attendance\Enums\FraudFlagType;
 use App\Modules\Attendance\Enums\OnsiteVerificationMode;
 use App\Modules\Attendance\Enums\PresenceCheckStatus;
+use App\Modules\Attendance\Models\AttendanceFraudFlag;
 use App\Modules\Attendance\Models\AttendancePolicy;
+use App\Modules\Attendance\Services\AttendanceAntiFraudService;
 use App\Modules\Attendance\Services\AttendanceClockService;
 use App\Modules\Attendance\Services\AttendancePresenceService;
 use App\Modules\Leaves\Enums\HalfDayPeriod;
@@ -20,6 +22,7 @@ use App\Modules\Leaves\Models\LeaveType;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Validation\ValidationException;
+use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
 class AttendanceStep3ClockAndPresenceTest extends TestCase
@@ -193,7 +196,7 @@ class AttendanceStep3ClockAndPresenceTest extends TestCase
         $this->assertSame(AttendanceStatus::PRESENT, $holidayCheckIn['record']->status);
     }
 
-    public function test_remote_webauthn_heartbeats_idle_flags_and_presence_checks(): void
+    public function test_remote_webauthn_heartbeats_without_idle_penalties_and_presence_checks(): void
     {
         $policy = AttendancePolicy::current();
         $policy->forceFill([
@@ -241,13 +244,15 @@ class AttendanceStep3ClockAndPresenceTest extends TestCase
         ], Carbon::parse('2026-12-06 09:30:00'));
         $this->assertSame(25, $hb1['record']->active_minutes);
 
-        // Idle heartbeat +25 minutes -> triggers IDLE_TIMEOUT flag
+        // Background heartbeat (+25 min working in external apps, e.g. Photoshop/Premiere) -> counts connected session, zero idle/penalty
         $hb2 = $this->presenceService->recordHeartbeat($remoteUser, [
             'is_active' => false,
             'idle_seconds' => 1500,
         ], Carbon::parse('2026-12-06 09:55:00'));
-        $this->assertSame(25, $hb2['record']->idle_minutes);
-        $this->assertTrue(
+        $this->assertSame(50, $hb2['record']->active_minutes);
+        $this->assertSame(0, $hb2['record']->idle_minutes);
+        $this->assertSame(100, (int) $hb2['record']->verification_score);
+        $this->assertFalse(
             $hb2['record']->fraudFlags->contains('flag_type', FraudFlagType::IDLE_TIMEOUT)
         );
 
@@ -281,5 +286,60 @@ class AttendanceStep3ClockAndPresenceTest extends TestCase
             $hb3['record']->fraudFlags->contains('flag_type', FraudFlagType::MISSED_PRESENCE_CHECKS)
         );
         $this->assertLessThan(100, $hb3['record']->verification_score);
+    }
+
+    public function test_legacy_idle_timeout_flags_carry_zero_penalty_and_are_excluded_from_reviews(): void
+    {
+        $manager = User::factory()->create(['role' => 'manager']);
+        $employee = User::factory()->create([
+            'role' => 'employee',
+            'work_type' => WorkType::REMOTE,
+            'work_start_time' => '09:00',
+            'work_end_time' => '17:00',
+            'working_days' => ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'],
+        ]);
+
+        $res = $this->clockService->checkIn($employee, [
+            'device_fingerprint' => 'fp-legacy-idle-1',
+            'ip' => '156.200.10.9',
+            'webauthn_verified' => true,
+        ], Carbon::today()->setTime(9, 0));
+
+        $record = $res['record'];
+        $record->forceFill(['idle_minutes' => 40, 'verification_score' => 85])->save();
+
+        AttendanceFraudFlag::create([
+            'attendance_record_id' => $record->id,
+            'user_id' => $employee->id,
+            'flag_type' => FraudFlagType::IDLE_TIMEOUT,
+            'severity' => 'medium',
+            'description' => 'Legacy historical idle flag',
+            'meta' => ['idle_minutes' => 40],
+            'is_resolved' => false,
+        ]);
+
+        $recalculated = app(AttendanceAntiFraudService::class)->recalculateVerificationScore($record->fresh());
+        $this->assertSame(100, $recalculated);
+        $this->assertSame(100, (int) $record->fresh()->verification_score);
+
+        Sanctum::actingAs($manager);
+
+        $summaryRes = $this->getJson('/api/attendance/reviews/summary')
+            ->assertOk()
+            ->json('data');
+        $this->assertSame(0, (int) ($summaryRes['unresolved_flags_count'] ?? -1));
+
+        $flagsRes = $this->getJson('/api/attendance/fraud-flags?is_resolved=false')
+            ->assertOk()
+            ->json('data.data');
+        $this->assertCount(0, $flagsRes);
+
+        $liveRes = $this->getJson('/api/attendance/team/live')
+            ->assertOk()
+            ->json('data.roster');
+        $empEntry = collect($liveRes)->firstWhere('user.id', $employee->id);
+        $this->assertNotNull($empEntry);
+        $this->assertSame(0, (int) $empEntry['record']['idle_minutes']);
+        $this->assertSame(0, (int) $empEntry['unresolved_flags_count']);
     }
 }

@@ -4,6 +4,7 @@ namespace App\Modules\Attendance\Models;
 
 use App\Models\User;
 use App\Modules\Attendance\Enums\AttendanceStatus;
+use App\Modules\Attendance\Enums\RegularizationStatus;
 use App\Modules\Leaves\Models\LeaveRequest;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -32,6 +33,7 @@ class AttendanceRecord extends Model
         'webauthn_verified',
         'last_heartbeat_at',
         'last_activity_at',
+        'last_verified_work_at',
         'active_minutes',
         'idle_minutes',
         'break_minutes',
@@ -44,10 +46,15 @@ class AttendanceRecord extends Model
         'resolution_notes',
         'resolved_by',
         'resolved_at',
+        'auto_closed_at',
+        'regularization_status',
+        'requested_check_out_at',
+        'regularization_reason',
+        'regularization_submitted_at',
     ];
 
     protected $casts = [
-        'work_date' => 'date',
+        'work_date' => 'date:Y-m-d',
         'check_in_at' => 'datetime',
         'check_out_at' => 'datetime',
         'check_in_lat' => 'float',
@@ -57,6 +64,7 @@ class AttendanceRecord extends Model
         'webauthn_verified' => 'boolean',
         'last_heartbeat_at' => 'datetime',
         'last_activity_at' => 'datetime',
+        'last_verified_work_at' => 'datetime',
         'active_minutes' => 'integer',
         'idle_minutes' => 'integer',
         'break_minutes' => 'integer',
@@ -65,6 +73,10 @@ class AttendanceRecord extends Model
         'verification_score' => 'integer',
         'status' => AttendanceStatus::class,
         'resolved_at' => 'datetime',
+        'auto_closed_at' => 'datetime',
+        'regularization_status' => RegularizationStatus::class,
+        'requested_check_out_at' => 'datetime',
+        'regularization_submitted_at' => 'datetime',
     ];
 
     public function user(): BelongsTo

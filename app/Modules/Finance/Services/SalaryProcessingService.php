@@ -100,6 +100,8 @@ class SalaryProcessingService
         // 4. معالجة الإجازات بدون أجر المعتمدة لهذا الشهر لكل موظف (للاستدلال عند صرف الراتب)
         $unpaidLeaveDaysByUser = $this->resolveUnpaidLeaveDaysByUser($salaryMonth);
         $attendanceByUser = $this->resolveAttendanceSummaryByUser($salaryMonth);
+        $totalIncompleteAttendanceDays = 0;
+        $employeesWithIncompleteCount = 0;
 
         // 5. معالجة موظفي النظام
         foreach ($users as $u) {
@@ -117,6 +119,13 @@ class SalaryProcessingService
             $unpaidDeductionEstimate = $unpaidDays > 0 && bccomp($dailySalaryRate, '0.0000', 4) === 1
                 ? bcmul($dailySalaryRate, number_format($unpaidDays, 2, '.', ''), 2)
                 : '0.00';
+
+            $empAttendance = $attendanceByUser[$u->id] ?? null;
+            $empIncompleteDays = (int) ($empAttendance['incomplete_days'] ?? 0);
+            if ($empIncompleteDays > 0) {
+                $totalIncompleteAttendanceDays += $empIncompleteDays;
+                $employeesWithIncompleteCount++;
+            }
 
             $trx = $paidByUser->get($u->id);
 
@@ -144,7 +153,8 @@ class SalaryProcessingService
                     'base_salary' => $u->salary ? (string) $u->salary : null,
                     'unpaid_leave_days' => $unpaidDays,
                     'unpaid_leave_deduction_estimate' => $unpaidDeductionEstimate,
-                    'attendance_summary' => $attendanceByUser[$u->id] ?? null,
+                    'attendance_summary' => $empAttendance,
+                    'incomplete_attendance_days' => $empIncompleteDays,
                     'is_system_user' => true,
                     'status' => 'paid',
                     'is_paid' => true,
@@ -184,7 +194,8 @@ class SalaryProcessingService
                     'base_salary' => $u->salary ? (string) $u->salary : null,
                     'unpaid_leave_days' => $unpaidDays,
                     'unpaid_leave_deduction_estimate' => $unpaidDeductionEstimate,
-                    'attendance_summary' => $attendanceByUser[$u->id] ?? null,
+                    'attendance_summary' => $empAttendance,
+                    'incomplete_attendance_days' => $empIncompleteDays,
                     'is_system_user' => true,
                     'status' => 'unpaid',
                     'is_paid' => false,
@@ -249,6 +260,8 @@ class SalaryProcessingService
                 'unpaid_count' => $unpaidCount,
                 'unpaid_managers_count' => $unpaidManagersCount,
                 'unpaid_employees_count' => $unpaidEmployeesCount,
+                'total_incomplete_attendance_days' => $totalIncompleteAttendanceDays,
+                'employees_with_incomplete_attendance_count' => $employeesWithIncompleteCount,
             ],
             'payroll_items' => $payrollItems,
             'employees' => $payrollItems,

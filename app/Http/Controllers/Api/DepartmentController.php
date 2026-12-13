@@ -12,14 +12,20 @@ class DepartmentController extends Controller
     // عرض الأقسام مع عدد الموظفين في كل قسم (للوحة المدير)
     public function index()
     {
-        $departments = Department::withCount('users')->orderBy('id', 'desc')->paginate(15);
+        $departments = Department::unarchived()
+            ->withCount([
+                'users' => fn ($q) => $q->unarchived(),
+                'projects' => fn ($q) => $q->unarchived(),
+            ])
+            ->orderBy('id', 'desc')
+            ->paginate(15);
         return response()->json($departments);
     }
 
     // جلب كل الأقسام بدون تقسيم (للقوائم المنسدلة عند إضافة موظف)
     public function listAll()
     {
-        return response()->json(Department::select('id', 'name')->get());
+        return response()->json(Department::unarchived()->select('id', 'name')->get());
     }
 
     // إضافة قسم جديد

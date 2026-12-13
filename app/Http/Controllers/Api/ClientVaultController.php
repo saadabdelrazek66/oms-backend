@@ -294,8 +294,11 @@ class ClientVaultController extends Controller
     public function index(Request $request)
     {
         $this->ensureVaultUnlocked($request);
-        $clients = Client::select(['id', 'name', 'logo', 'phones', 'emails'])
-            ->with('credentials:id,client_id,platform,login_url,email,username,backup_email,phone,password,two_factor_notes')
+        $clients = Client::active()
+            ->select(['id', 'name', 'logo', 'phones', 'emails'])
+            ->with(['credentials' => function ($q) {
+                $q->active()->select(['id', 'client_id', 'platform', 'login_url', 'email', 'username', 'backup_email', 'phone', 'password', 'two_factor_notes']);
+            }])
             ->get();
         $jsonData = json_encode($clients);
 

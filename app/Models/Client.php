@@ -8,11 +8,14 @@ use Spatie\Activitylog\Traits\LogsActivity;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use App\Enums\DriveLinkType;
+use App\Services\ActivityLogHelper;
 use App\Services\CatalogCache;
+use App\Traits\Archivable;
+use Spatie\Activitylog\Contracts\Activity;
 
 class Client extends Model
 {
-    use LogsActivity, SoftDeletes;
+    use LogsActivity, SoftDeletes, Archivable;
     protected $fillable = [
         'name',
         'sales_rep_id',
@@ -62,7 +65,20 @@ class Client extends Model
         return LogOptions::defaults()
             ->logFillable()->logOnlyDirty()->dontSubmitEmptyLogs()
             ->useLogName('Client')
-            ->setDescriptionForEvent(fn(string $eventName) => "قام المستخدم بـ {$eventName} بيانات العميل");
+            ->setDescriptionForEvent(fn (string $eventName) => 'تم ' . ActivityLogHelper::eventActionArabic($eventName) . ' بيانات العميل');
+    }
+
+    public function tapActivity(Activity $activity, string $eventName): void
+    {
+        ActivityLogHelper::tapStandardEntity(
+            $activity,
+            $eventName,
+            'بيانات العميل',
+            $this->id,
+            $this->name,
+            ['client_id' => $this->id, 'client_name' => $this->name],
+            self::class
+        );
     }
 
     protected static function booted(): void

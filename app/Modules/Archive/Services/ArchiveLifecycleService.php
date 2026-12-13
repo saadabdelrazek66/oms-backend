@@ -2,15 +2,24 @@
 
 namespace App\Modules\Archive\Services;
 
+use App\Models\Client;
+use App\Models\ClientCredential;
 use App\Models\ContentPlan;
+use App\Models\Department;
 use App\Models\PlanPost;
 use App\Models\Project;
 use App\Models\Task;
 use App\Models\TaskWorkloadAllocation;
+use App\Models\User;
 use App\Modules\Archive\Models\ArchiveFolder;
+use App\Modules\Pricing\Models\PricingService;
+use App\Modules\Pricing\Models\Quotation;
 use App\Modules\QuickTasks\Models\QuickTask;
+use App\Modules\Subscriptions\Models\Subscription;
+use App\Services\CatalogCache;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 
 class ArchiveLifecycleService
@@ -20,6 +29,13 @@ class ArchiveLifecycleService
         ContentPlan::class => 'content_plans',
         PlanPost::class => 'plan_posts',
         QuickTask::class => 'quick_tasks',
+        Client::class => 'clients',
+        ClientCredential::class => 'client_credentials',
+        Quotation::class => 'quotations',
+        PricingService::class => 'pricing_services',
+        Subscription::class => 'subscriptions',
+        Department::class => 'departments',
+        User::class => 'users',
     ];
 
     /**
@@ -47,7 +63,7 @@ class ArchiveLifecycleService
             throw new \InvalidArgumentException('Model is not archivable: ' . get_class($model));
         }
 
-        return DB::transaction(function () use ($model, $userId, $reason, $folderId, $isAuto) {
+        $result = DB::transaction(function () use ($model, $userId, $reason, $folderId, $isAuto) {
             $resolvedFolderId = $folderId;
             if ($resolvedFolderId === null) {
                 $moduleKey = $this->resolveModuleKey($model);
@@ -63,12 +79,21 @@ class ArchiveLifecycleService
             $saved = $model->markArchived($userId, $reason, $resolvedFolderId, $isAuto);
             $cleanedAllocations = $this->clearFutureWorkloadAllocations($model);
 
+            if ($model instanceof User) {
+                // إبطال كافة جلسات وتوكنات الدخول الخاصة بالمستخدم المؤرشف فوراً
+                $model->tokens()->delete();
+            }
+
             return [
                 'archived' => $saved,
                 'folder_id' => $resolvedFolderId,
                 'cleaned_allocations' => $cleanedAllocations,
             ];
         });
+
+        $this->invalidateModelCaches($model);
+
+        return $result;
     }
 
     /**
@@ -80,7 +105,12 @@ class ArchiveLifecycleService
             throw new \InvalidArgumentException('Model is not archivable: ' . get_class($model));
         }
 
-        return DB::transaction(fn () => $model->restoreFromArchive());
+        $restored = DB::transaction(fn () => $model->restoreFromArchive());
+        if ($restored) {
+            $this->invalidateModelCaches($model);
+        }
+
+        return $restored;
     }
 
     /**
@@ -89,12 +119,19 @@ class ArchiveLifecycleService
      */
     public function clearFutureWorkloadAllocations(Model $model): int
     {
+        $today = Carbon::today()->toDateString();
+
+        if ($model instanceof User) {
+            return TaskWorkloadAllocation::where('user_id', $model->id)
+                ->whereDate('work_date', '>', $today)
+                ->delete();
+        }
+
         $targets = $this->resolveAllocatableTargets($model);
         if (empty($targets['ids']) || empty($targets['type'])) {
             return 0;
         }
 
-        $today = Carbon::today()->toDateString();
         $type = $targets['type'];
         $ids = $targets['ids'];
 
@@ -161,6 +198,24 @@ class ArchiveLifecycleService
                     'is_displaced' => false,
                     'displaced_reason' => null,
                 ]);
+        }
+    }
+
+    private function invalidateModelCaches(Model $model): void
+    {
+        if ($model instanceof Client) {
+            CatalogCache::bump(CatalogCache::DOMAIN_CLIENTS_OPTIONS);
+            CatalogCache::bump(CatalogCache::DOMAIN_MANAGER_DASHBOARD);
+        } elseif ($model instanceof User || $model instanceof Department) {
+            CatalogCache::bump(CatalogCache::DOMAIN_USERS_OPTIONS);
+            CatalogCache::bump(CatalogCache::DOMAIN_MANAGER_DASHBOARD);
+        } elseif ($model instanceof PricingService) {
+            Cache::forget((string) config('pricing.cache.options_key', 'pricing_service_options_v1'));
+        } elseif ($model instanceof ContentPlan || $model instanceof PlanPost) {
+            CatalogCache::bump(CatalogCache::DOMAIN_CONTENT_PLANS_OPTIONS);
+            CatalogCache::bump(CatalogCache::DOMAIN_MANAGER_DASHBOARD);
+        } elseif ($model instanceof Project) {
+            CatalogCache::bump(CatalogCache::DOMAIN_MANAGER_DASHBOARD);
         }
     }
 }

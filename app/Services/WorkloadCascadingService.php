@@ -1257,7 +1257,7 @@ class WorkloadCascadingService
         // قائمة الموظفين للمدير للتنقل والفلترة السريعة مع مؤشرات الحِمل اليومي
         $employeesList = [];
         if ($isManager) {
-            $employees = User::with('departments:id,name,weekend_days')
+            $employees = User::unarchived()->with('departments:id,name,weekend_days')
                 ->where('role', 'employee')
                 ->orderBy('name')
                 ->get(['id', 'name', 'job_title', 'role', 'daily_work_hours', 'working_days', 'work_start_day', 'work_end_day']);

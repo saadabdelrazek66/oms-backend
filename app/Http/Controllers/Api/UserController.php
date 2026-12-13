@@ -51,7 +51,7 @@ class UserController extends Controller
             $variant,
             600,
             function () use ($columns, $withDepartments, $excludeManagers) {
-                $query = User::query()->select($columns);
+                $query = User::query()->unarchived()->select($columns);
 
                 if ($excludeManagers) {
                     $query->where('role', '!=', 'manager');
@@ -74,7 +74,7 @@ class UserController extends Controller
     public function index(Request $request)
     {
         $perPage = min(100, max(5, (int)$request->input('per_page', 15)));
-        $users = User::with('departments:id,name')->orderBy('id', 'desc')->paginate($perPage);
+        $users = User::unarchived()->with('departments:id,name')->orderBy('id', 'desc')->paginate($perPage);
         return response()->json($users);
     }
 

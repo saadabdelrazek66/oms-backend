@@ -113,7 +113,8 @@ class LeaveWorkScheduleService
         $companyDefaults = $this->getCompanyWeekendDays();
 
         return Department::query()
-            ->withCount('users')
+            ->unarchived()
+            ->withCount(['users' => fn ($q) => $q->unarchived()])
             ->orderBy('name')
             ->get()
             ->map(function (Department $dept) use ($companyDefaults) {

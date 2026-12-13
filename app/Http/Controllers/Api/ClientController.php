@@ -30,6 +30,7 @@ class ClientController extends Controller
             'gl' . ($withGroupLinks ? 1 : 0),
             600,
             fn () => Client::query()
+                ->active()
                 ->select($columns)
                 ->orderBy('name')
                 ->get()
@@ -48,7 +49,7 @@ class ClientController extends Controller
     public function index(Request $request)
     {
         $perPage = min(100, max(5, (int)$request->input('per_page', 15)));
-        $clients = Client::with([
+        $clients = Client::active()->with([
             'contacts:id,client_id,contact_name,contact_method,contact_details',
             'driveLinks:id,client_id,title,url',
             'salesRep:id,name,email,work_type,commission_type,commission_rate'

@@ -30,6 +30,9 @@ class AttendancePolicy extends Model
         'remote_presence_checks_count',
         'presence_check_timeout_minutes',
         'auto_close_incomplete_after_hours',
+        'monthly_forgot_checkout_allowance',
+        'checkout_reminder_enabled',
+        'checkout_reminder_delay_minutes',
         'updated_by',
     ];
 
@@ -50,6 +53,9 @@ class AttendancePolicy extends Model
         'remote_presence_checks_count' => 'integer',
         'presence_check_timeout_minutes' => 'integer',
         'auto_close_incomplete_after_hours' => 'integer',
+        'monthly_forgot_checkout_allowance' => 'integer',
+        'checkout_reminder_enabled' => 'boolean',
+        'checkout_reminder_delay_minutes' => 'integer',
     ];
 
     public function updatedBy(): BelongsTo

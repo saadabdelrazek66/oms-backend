@@ -178,6 +178,10 @@ class PerformanceReportingService
 
         $usersQuery = User::query()
             ->where('role', '!=', 'manager')
+            ->where(function ($q) use ($startDate): void {
+                $q->whereNull('users.archived_at')
+                    ->orWhere('users.archived_at', '>', $startDate);
+            })
             ->select(['id', 'name', 'job_title', 'work_type'])
             ->with(['departments:id,name']);
 
