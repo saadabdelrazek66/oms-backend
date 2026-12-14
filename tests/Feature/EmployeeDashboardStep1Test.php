@@ -122,11 +122,12 @@ class EmployeeDashboardStep1Test extends TestCase
         ]);
 
         // Post D: NOT delivered yet and past deadline -> reviewer must NOT be blamed!
-        PlanPost::create([
+        $overduePendingPost = PlanPost::create([
             'content_plan_id' => $plan->id,
             'designer_id' => $designer->id,
             'reviewer_ids' => [$reviewer->id],
-            'post_type' => 'تصميم',
+            'post_type' => 'Static Posts',
+            'publishing_platform' => json_encode(['Facebook', 'Instagram']),
             'target_date' => '2026-12-09',
             'deadline' => '2026-12-09 12:00:00',
             'delivered_at' => null,
@@ -140,6 +141,7 @@ class EmployeeDashboardStep1Test extends TestCase
             'designer_id' => $otherDesigner->id,
             'reviewer_ids' => [$reviewer->id],
             'post_type' => 'تصميم',
+            'publishing_platform' => json_encode(['TikTok', 'Reels']),
             'target_date' => '2026-12-09',
             'deadline' => '2026-12-09 15:00:00',
             'delivered_at' => '2026-12-09 10:00:00',
@@ -192,6 +194,15 @@ class EmployeeDashboardStep1Test extends TestCase
         // Rejected items must be prioritized at top of shortcomings
         $this->assertTrue($resDesigner->json('data.shortcomings.items.0.is_rejected'));
 
+        $shortcomingTitles = collect($resDesigner->json('data.shortcomings.items'))->pluck('title')->implode(' | ');
+        $this->assertStringContainsString('Static Posts — Facebook، Instagram', $shortcomingTitles);
+        $this->assertStringNotContainsString('["Facebook","Instagram"]', $shortcomingTitles);
+
+        $overduePostItem = collect($resDesigner->json('data.shortcomings.items'))
+            ->firstWhere('id', $overduePendingPost->id);
+        $this->assertNotNull($overduePostItem);
+        $this->assertSame("/plan-board/{$plan->id}?postId={$overduePendingPost->id}", $overduePostItem['route']);
+
         // Strict upcoming priorities: overdue task MUST NOT appear in upcoming_tasks, only Jan 2027 task!
         $this->assertCount(1, $resDesigner->json('data.priorities.upcoming_tasks'));
         $this->assertSame('مهمة ليناير', $resDesigner->json('data.priorities.upcoming_tasks.0.title'));
@@ -209,7 +220,9 @@ class EmployeeDashboardStep1Test extends TestCase
             ->assertJsonPath('data.stats.review_queue.overdue', 1)
             ->assertJsonPath('data.review_queue.pending', 1)
             ->assertJsonCount(1, 'data.review_queue.items')
-            ->assertJsonPath('data.review_queue.items.0.id', $reviewPendingPost->id);
+            ->assertJsonPath('data.review_queue.items.0.id', $reviewPendingPost->id)
+            ->assertJsonPath('data.review_queue.items.0.title', 'تصميم — TikTok، Reels')
+            ->assertJsonPath('data.review_queue.items.0.route', "/plan-board/{$plan->id}?postId={$reviewPendingPost->id}");
 
         // When reviewer submits their approval inside multi-reviewer status map, review_queue drops to 0
         $reviewPendingPost->forceFill([

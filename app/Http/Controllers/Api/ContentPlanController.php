@@ -155,8 +155,14 @@ class ContentPlanController extends Controller
     public function show(ContentPlan $content_plan)
     {
         $user = auth()->user();
-        $userRole = is_object($user->role) ? ($user->role->value ?? '') : (string)($user->role ?? '');
-        $isManager = in_array($userRole, ['manager', 'admin']) || ($user->job_title === 'Account Manager');
+        $isManager = $this->isPlanManager($user);
+        $canViewFullPlan = $isManager || $user->hasPermission('plans.view');
+
+        if (!$canViewFullPlan && !$this->userHasPlanAccess($content_plan, $user)) {
+            return response()->json([
+                'message' => 'عذراً، لا تملك صلاحية عرض هذه الخطة لأنك لست مكلفاً بأي مهام أو منشورات فيها.'
+            ], 403);
+        }
 
         if (!$isManager && $content_plan->requires_review && !in_array($content_plan->status, ['reviewed', 'completed'])) {
             return response()->json([
@@ -164,17 +170,28 @@ class ContentPlanController extends Controller
             ], 403);
         }
 
-        $content_plan->load([
-            'users:id,name,phone,role,job_title',
-            'client:id,name,phones,group_links,logo',
-            'client.driveLinks:id,client_id,title,url',
-            'client.contacts:id,client_id,contact_name,contact_method,contact_details',
-            'reviewHistories:id,content_plan_id,reviewer_id,action,notes,created_at',
-            'reviewHistories.reviewer:id,name',
-            'clientFollowUps:id,content_plan_id,user_id,content,image_path,created_at',
-            'clientFollowUps.user:id,name',
-            'items:id,content_plan_id,plan_item_estimate_id,item_name,quantity,hours_per_unit,total_hours',
-        ]);
+        if ($canViewFullPlan) {
+            $content_plan->load([
+                'users:id,name,phone,role,job_title',
+                'client:id,name,phones,group_links,logo',
+                'client.driveLinks:id,client_id,title,url',
+                'client.contacts:id,client_id,contact_name,contact_method,contact_details',
+                'reviewHistories:id,content_plan_id,reviewer_id,action,notes,created_at',
+                'reviewHistories.reviewer:id,name',
+                'clientFollowUps:id,content_plan_id,user_id,content,image_path,created_at',
+                'clientFollowUps.user:id,name',
+                'items:id,content_plan_id,plan_item_estimate_id,item_name,quantity,hours_per_unit,total_hours',
+            ]);
+        } else {
+            // Scoped operational payload for executors/reviewers viewing the Posts Spreadsheet
+            // without exposing plan management financials, client contacts, or internal notes.
+            $content_plan->load([
+                'users:id,name,role,job_title',
+                'client:id,name,logo',
+                'client.driveLinks:id,client_id,title,url',
+                'items:id,content_plan_id,plan_item_estimate_id,item_name',
+            ]);
+        }
 
         $driveLinks = $content_plan->client?->driveLinks;
 
@@ -193,6 +210,21 @@ class ContentPlanController extends Controller
         );
 
         $content_plan->client?->unsetRelation('driveLinks');
+
+        if (!$canViewFullPlan) {
+            $content_plan->makeHidden([
+                'notes',
+                'final_link',
+                'total_estimated_hours',
+                'planned_initial_delivery_date',
+                'actual_initial_delivery_date',
+                'planned_review_date',
+                'actual_review_date',
+                'planned_delivery_date',
+                'client_approved_at',
+                'is_client_approved',
+            ]);
+        }
 
         return response()->json([
             'data' => $content_plan
@@ -375,6 +407,13 @@ class ContentPlanController extends Controller
     // ==========================================
     public function submitForReview(Request $request, ContentPlan $content_plan)
     {
+        $user = $request->user();
+        if (!$this->isPlanManager($user) && !$this->isPlanResponsibleUser($content_plan, $user)) {
+            return response()->json([
+                'message' => 'غير مصرح لك. تسليم الخطة للمراجعة مخصص للمسئول عن الخطة أو المدير فقط.'
+            ], 403);
+        }
+
         $validated = $request->validate([
             'link' => ['required', 'url', new \App\Rules\ValidDriveFileLink()],
             'notes' => ['nullable', 'string'],
@@ -423,6 +462,13 @@ class ContentPlanController extends Controller
     // ==========================================
     public function submitFinalDelivery(Request $request, ContentPlan $content_plan)
     {
+        $user = $request->user();
+        if (!$this->isPlanManager($user) && !$this->isPlanResponsibleUser($content_plan, $user)) {
+            return response()->json([
+                'message' => 'غير مصرح لك. التسليم النهائي للخطة مخصص للمسئول عن الخطة أو المدير فقط.'
+            ], 403);
+        }
+
         $validated = $request->validate([
             'link' => ['required', 'url', new \App\Rules\ValidDriveFileLink()],
             'notes' => ['nullable', 'string'],
@@ -682,9 +728,8 @@ class ContentPlanController extends Controller
     public function toggleClientApproval(Request $request, ContentPlan $contentPlan)
     {
         $user = auth()->user();
-        $userRole = is_object($user->role) ? ($user->role->value ?? '') : $user->role;
-        $isManager = in_array($userRole, ['manager', 'admin']) || ($user->job_title === 'Account Manager');
-        $isResponsible = $contentPlan->users()->where('users.id', $user->id)->wherePivot('task_role', 'responsible')->exists();
+        $isManager = $this->isPlanManager($user);
+        $isResponsible = $this->isPlanResponsibleUser($contentPlan, $user);
 
         if (!$isManager && !$isResponsible) {
             return response()->json([
@@ -723,6 +768,43 @@ class ContentPlanController extends Controller
             'message' => $message,
             'data' => $contentPlan
         ]);
+    }
+
+    private function isPlanManager(User $user): bool
+    {
+        $userRole = is_object($user->role) ? ($user->role->value ?? '') : (string) ($user->role ?? '');
+        return in_array($userRole, ['manager', 'admin'], true) || ($user->job_title === 'Account Manager');
+    }
+
+    private function isPlanResponsibleUser(ContentPlan $plan, User $user): bool
+    {
+        return $plan->users()
+            ->where('users.id', $user->id)
+            ->wherePivot('task_role', 'responsible')
+            ->exists();
+    }
+
+    private function userHasPlanAccess(ContentPlan $plan, User $user): bool
+    {
+        if ($plan->users()->where('users.id', $user->id)->exists()) {
+            return true;
+        }
+
+        $hasAssignedPost = $plan->posts()->where(function ($q) use ($user) {
+            $q->where('designer_id', $user->id)
+                ->orWhereJsonContains('reviewer_ids', $user->id)
+                ->orWhereJsonContains('reviewer_ids', (string) $user->id);
+        })->exists();
+
+        if ($hasAssignedPost) {
+            return true;
+        }
+
+        if ($user->job_title === 'Media Buyer') {
+            return $plan->posts()->where('finance_status', 'ممول')->exists();
+        }
+
+        return false;
     }
 
     /**

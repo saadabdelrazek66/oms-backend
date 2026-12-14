@@ -184,7 +184,7 @@ class PlanPostController extends Controller
     public function show(PlanPost $post)
     {
         $user = auth()->user();
-        $isManager = $user->isManager() || $user->hasPermission('workload.manage');
+        $isManager = $user->isManager() || $user->hasPermission('workload.manage') || $user->hasPermission('plans.view');
         $reviewerIds = is_array($post->reviewer_ids) ? array_map('intval', $post->reviewer_ids) : [];
         $isDesigner = (int) $post->designer_id === (int) $user->id;
         $isReviewer = in_array((int) $user->id, $reviewerIds, true);
@@ -342,12 +342,24 @@ class PlanPostController extends Controller
             }
         }
 
-        // --- 2. حماية حقول التسليم ---
+        // --- 2. حماية حقول التسليم والتحقق من وجود رابط تسليم فعلي ---
         if ($request->has('delivery_links') || $request->has('delivered_at')) {
             if (!$isManager && !$isExecutor) {
                 return response()->json([
                     'message' => 'غير مصرح لك. فقط المنفذ المكلف أو المدير يمكنهم إضافة روابط التسليم.'
                 ], 403);
+            }
+        }
+
+        if ($request->filled('delivered_at')) {
+            $effectiveDeliveryLinks = $request->has('delivery_links')
+                ? $request->input('delivery_links')
+                : $post->delivery_links;
+
+            if (!$this->hasValidDeliveryLinkValue($effectiveDeliveryLinks)) {
+                return response()->json([
+                    'message' => 'لا يمكن تسجيل تسليم المنشور بدون إرفاق رابط تسليم صالح (يبدأ بـ http) في خانة التسليم.'
+                ], 422);
             }
         }
 
@@ -960,14 +972,41 @@ class PlanPostController extends Controller
             ], 403);
         }
 
-        $post->update([
-            'delivered_at' => now(),                 
-            'review_status' => 'قيد الانتظار',       
-            'manager_review_status' => 'قيد الانتظار', 
-            'reviewers_statuses' => [],              
-            'department_approved_at' => null,        
-            'manager_approved_at' => null,           
-        ]);
+        $effectiveDeliveryLinks = $request->has('delivery_links')
+            ? $request->input('delivery_links')
+            : $post->delivery_links;
+
+        if (!$this->hasValidDeliveryLinkValue($effectiveDeliveryLinks)) {
+            return response()->json([
+                'message' => 'لا يمكن إعادة إرسال المنشور للمراجعة بدون إرفاق رابط تسليم صالح (يبدأ بـ http).'
+            ], 422);
+        }
+
+        $lockedFields = is_array($post->locked_fields) ? $post->locked_fields : (json_decode($post->locked_fields, true) ?? []);
+        if (
+            !$isManager
+            && $request->has('delivery_links')
+            && in_array('delivery_links', $lockedFields, true)
+            && trim((string) $request->input('delivery_links')) !== trim((string) $post->delivery_links)
+        ) {
+            return response()->json([
+                'message' => 'عذراً، لا يمكنك تعديل رابط التسليم لأنه مقفل ومثبت من قِبل المدير 🔒'
+            ], 403);
+        }
+
+        $updateData = [
+            'delivered_at' => now(),
+            'review_status' => 'قيد الانتظار',
+            'manager_review_status' => 'قيد الانتظار',
+            'reviewers_statuses' => [],
+            'department_approved_at' => null,
+            'manager_approved_at' => null,
+        ];
+        if ($request->filled('delivery_links')) {
+            $updateData['delivery_links'] = $request->input('delivery_links');
+        }
+
+        $post->update($updateData);
 
         $whatsappPayload = $this->generateWhatsAppPayload('resubmitted', $post);
 
@@ -2012,5 +2051,22 @@ class PlanPostController extends Controller
         } catch (\Throwable $e) {
             return (string) $date;
         }
+    }
+
+    /**
+     * التحقق من وجود رابط تسليم فعلي غير فارغ يحتوي على URL يبدأ بـ http أو https
+     */
+    private function hasValidDeliveryLinkValue(mixed $value): bool
+    {
+        if (!is_string($value) && !is_numeric($value)) {
+            return false;
+        }
+
+        $trimmed = trim((string) $value);
+        if ($trimmed === '') {
+            return false;
+        }
+
+        return (bool) preg_match('/https?:\/\/[^\s]+/i', $trimmed);
     }
 }

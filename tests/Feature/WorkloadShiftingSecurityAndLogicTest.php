@@ -433,6 +433,7 @@ class WorkloadShiftingSecurityAndLogicTest extends TestCase
         // 3. تسليم المنشور ينظف الساعات المستقبلية ولا يظهر مشفتاً في getUserTasks
         $this->actingAs($this->manager, 'sanctum')
             ->putJson("/api/plan-posts/{$post->id}", [
+                'delivery_links' => 'https://drive.google.com/file/d/workload-cleanup-test/view',
                 'delivered_at' => now()->format('Y-m-d H:i:s'),
             ])
             ->assertStatus(200);

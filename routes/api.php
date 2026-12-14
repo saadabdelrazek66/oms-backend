@@ -110,7 +110,7 @@ Route::middleware(['auth:sanctum'])->group(function () {
 
     Route::get('/content-plans/options', [ContentPlanController::class, 'options']);
     Route::get('/content-plans', [ContentPlanController::class, 'index'])->middleware('permission:plans.view');
-    Route::get('/content-plans/{content_plan}', [ContentPlanController::class, 'show'])->middleware('permission:plans.view');
+    Route::get('/content-plans/{content_plan}', [ContentPlanController::class, 'show']);
     Route::get('/plans/boards', [App\Http\Controllers\Api\ContentPlanController::class, 'boardPlans'])->middleware('permission:plans.view,posts.view');
 
     // مسارات أفعال الخطط

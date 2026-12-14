@@ -215,20 +215,16 @@ class EmployeeDashboardService
             }
 
             if (count($items) < 8) {
-                $platforms = is_array($post->publishing_platform)
-                    ? implode('، ', array_filter($post->publishing_platform))
-                    : (string) ($post->publishing_platform ?? '');
-
                 $items[] = [
                     'id' => $post->id,
                     'content_plan_id' => $post->content_plan_id,
-                    'title' => trim(($post->post_type ?: 'منشور') . ($platforms !== '' ? " - {$platforms}" : '')),
+                    'title' => $this->formatPostTitle($post),
                     'client_name' => $post->plan?->client?->name ?? 'عميل',
                     'designer_name' => $post->designer?->name ?? 'المصمم',
                     'deadline' => $post->deadline?->format('Y-m-d H:i:s'),
                     'delivered_at' => $post->delivered_at?->format('Y-m-d H:i:s'),
                     'is_overdue' => $isOverdue,
-                    'route' => "/plan-board/{$post->content_plan_id}",
+                    'route' => "/plan-board/{$post->content_plan_id}?postId={$post->id}",
                 ];
             }
         }
@@ -362,22 +358,18 @@ class EmployeeDashboardService
         foreach ($shortcomingPosts as $post) {
             $isRejected = $post->review_status === 'مرفوض' || $post->manager_review_status === 'مرفوض';
             $isOverdue = $post->deadline !== null && Carbon::parse($post->deadline)->lt($now);
-            $platforms = is_array($post->publishing_platform)
-                ? implode('، ', array_filter($post->publishing_platform))
-                : (string) ($post->publishing_platform ?? '');
-            $title = trim(($post->post_type ?: 'منشور') . ($platforms !== '' ? " - {$platforms}" : ''));
 
             $allItems[] = $this->formatShortcomingItem(
                 'post',
                 'منشور خطة',
                 $post->id,
-                $title,
+                $this->formatPostTitle($post),
                 $post->plan?->client?->name ?? 'عميل',
                 $post->deadline,
                 $isRejected,
                 $isOverdue,
                 $now,
-                "/plan-board/{$post->content_plan_id}"
+                "/plan-board/{$post->content_plan_id}?postId={$post->id}"
             );
         }
 
@@ -530,6 +522,24 @@ class EmployeeDashboardService
             ->orderBy('deadline', 'asc')
             ->take(5)
             ->get();
+    }
+
+    private function formatPostTitle(PlanPost $post): string
+    {
+        $raw = $post->publishing_platform;
+        if (is_string($raw)) {
+            $trimmed = trim($raw);
+            $decoded = str_starts_with($trimmed, '[') ? json_decode($trimmed, true) : null;
+            $raw = is_array($decoded) ? $decoded : $trimmed;
+        }
+
+        $platforms = is_array($raw)
+            ? implode('، ', array_filter(array_map(static fn ($item) => trim((string) $item), $raw)))
+            : trim((string) ($raw ?? ''));
+
+        $type = trim((string) ($post->post_type ?: 'منشور'));
+
+        return $platforms !== '' ? "{$type} — {$platforms}" : $type;
     }
 
     private function percentage(int $part, int $total): int
