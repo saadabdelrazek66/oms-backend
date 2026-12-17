@@ -81,24 +81,54 @@ class AttendanceStep6ValidationTest extends TestCase
         ])->assertStatus(422)
             ->assertJsonValidationErrors(['lat']);
 
-        // Spoofed webauthn_verified=true without credential ID rejected
+        // Spoofed webauthn_verified=true without cryptographic challenge/signature rejected
         $this->postJson('/api/attendance/check-in', [
             'device_fingerprint' => 'fp-strict-device-001',
             'webauthn_verified' => true,
         ])->assertStatus(422)
-            ->assertJsonValidationErrors(['webauthn_credential_id']);
+            ->assertJsonValidationErrors([
+                'webauthn_credential_id',
+                'webauthn_challenge_id',
+                'webauthn_client_data_json',
+                'webauthn_authenticator_data',
+                'webauthn_signature',
+            ]);
 
-        // Mismatched WebAuthn credential against bound device credential rejected
+        // Mismatched WebAuthn credential / missing public key rejected
+        $challengeRes = $this->postJson('/api/attendance/webauthn/challenge', [
+            'purpose' => 'assertion',
+            'device_fingerprint' => 'fp-strict-device-001',
+        ])->assertOk();
+
         $this->postJson('/api/attendance/check-in', [
             'device_fingerprint' => 'fp-strict-device-001',
             'webauthn_verified' => true,
             'webauthn_credential_id' => 'cred-fake-999',
+            'webauthn_challenge_id' => $challengeRes->json('data.challenge_id'),
+            'webauthn_client_data_json' => rtrim(strtr(base64_encode(json_encode([
+                'type' => 'webauthn.get',
+                'challenge' => $challengeRes->json('data.challenge'),
+                'origin' => 'http://localhost',
+            ])), '+/', '-_'), '='),
+            'webauthn_authenticator_data' => rtrim(strtr(base64_encode(hash('sha256', 'localhost', true) . "\x01\x00\x00\x00\x01"), '+/', '-_'), '='),
+            'webauthn_signature' => rtrim(strtr(base64_encode('invalid-sig-bytes-0123456789'), '+/', '-_'), '='),
         ])->assertStatus(422)
             ->assertJsonValidationErrors(['webauthn_credential_id']);
 
         // Binding WebAuthn onto a revoked device rejected
+        $regChallengeRes = $this->postJson('/api/attendance/webauthn/challenge', [
+            'purpose' => 'register',
+        ])->assertOk();
+
         $this->postJson("/api/attendance/my-devices/{$revokedDevice->id}/webauthn", [
+            'challenge_id' => $regChallengeRes->json('data.challenge_id'),
             'webauthn_credential_id' => 'cred-new-111',
+            'webauthn_public_key' => str_repeat('A', 64),
+            'client_data_json' => rtrim(strtr(base64_encode(json_encode([
+                'type' => 'webauthn.create',
+                'challenge' => $regChallengeRes->json('data.challenge'),
+                'origin' => 'http://localhost',
+            ])), '+/', '-_'), '='),
         ])->assertStatus(422)
             ->assertJsonValidationErrors(['device']);
 

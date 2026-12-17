@@ -10,12 +10,17 @@ use Illuminate\Console\Command;
 
 class DispatchPresenceCheckCommand extends Command
 {
-    protected $signature = 'attendance:dispatch-presence {user_id? : Optional user ID (defaults to latest active shift today)} {--force : Issue a new check even if one is already pending}';
+    protected $signature = 'attendance:dispatch-presence {user_id? : Optional user ID (defaults to latest active shift today)} {--force : Issue a new check even if one is already pending} {--scheduled : Run automated remote presence sweep and dispatch across open shifts}';
 
-    protected $description = 'إرسال تحقق تواجد عشوائي فوري لجلسة عمل مفتوحة اليوم لاختبار التنبيه محلياً.';
+    protected $description = 'إرسال تحقق تواجد عشوائي من الخادم وإغلاق التحققات المنتهية مع إشعار فوري.';
 
     public function handle(AttendancePresenceService $presenceService): int
     {
+        if ($this->option('scheduled')) {
+            $result = $presenceService->dispatchDueRemotePresenceChecks();
+            $this->info("Scheduled sweep complete | expired: {$result['expired_checks']}, dispatched: {$result['dispatched_checks']}");
+            return self::SUCCESS;
+        }
         $query = AttendanceRecord::query()
             ->whereDate('work_date', today())
             ->whereNotNull('check_in_at')

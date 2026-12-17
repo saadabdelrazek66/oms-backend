@@ -99,9 +99,12 @@ class SalaryProcessingService
 
         // 4. معالجة الإجازات بدون أجر المعتمدة لهذا الشهر لكل موظف (للاستدلال عند صرف الراتب)
         $unpaidLeaveDaysByUser = $this->resolveUnpaidLeaveDaysByUser($salaryMonth);
-        $attendanceByUser = $this->resolveAttendanceSummaryByUser($salaryMonth);
+        $attendanceData = $this->resolveAttendanceSummaryWithLock($salaryMonth);
+        $attendanceByUser = $attendanceData['by_user'];
+        $isMonthLocked = $attendanceData['is_month_locked'];
         $totalIncompleteAttendanceDays = 0;
         $employeesWithIncompleteCount = 0;
+        $totalAttendanceDeductionEstimate = 0.0;
 
         // 5. معالجة موظفي النظام
         foreach ($users as $u) {
@@ -126,6 +129,16 @@ class SalaryProcessingService
                 $totalIncompleteAttendanceDays += $empIncompleteDays;
                 $employeesWithIncompleteCount++;
             }
+
+            $attendanceDeductionFloat = (float) ($empAttendance['total_attendance_deduction_estimate'] ?? 0.0);
+            $attendanceDeductionEstimate = number_format($attendanceDeductionFloat, 2, '.', '');
+            $totalAttendanceDeductionEstimate = round($totalAttendanceDeductionEstimate + $attendanceDeductionFloat, 2);
+            $totalPayrollDeductionEstimate = bcadd($unpaidDeductionEstimate, $attendanceDeductionEstimate, 2);
+            $estimatedNetSalary = $u->salary && (float) $u->salary > 0
+                ? (bccomp((string) $u->salary, $totalPayrollDeductionEstimate, 2) >= 0
+                    ? bcsub((string) $u->salary, $totalPayrollDeductionEstimate, 2)
+                    : '0.00')
+                : null;
 
             $trx = $paidByUser->get($u->id);
 
@@ -153,6 +166,9 @@ class SalaryProcessingService
                     'base_salary' => $u->salary ? (string) $u->salary : null,
                     'unpaid_leave_days' => $unpaidDays,
                     'unpaid_leave_deduction_estimate' => $unpaidDeductionEstimate,
+                    'attendance_deduction_estimate' => $attendanceDeductionEstimate,
+                    'total_payroll_deduction_estimate' => $totalPayrollDeductionEstimate,
+                    'estimated_net_salary' => $estimatedNetSalary,
                     'attendance_summary' => $empAttendance,
                     'incomplete_attendance_days' => $empIncompleteDays,
                     'is_system_user' => true,
@@ -194,6 +210,9 @@ class SalaryProcessingService
                     'base_salary' => $u->salary ? (string) $u->salary : null,
                     'unpaid_leave_days' => $unpaidDays,
                     'unpaid_leave_deduction_estimate' => $unpaidDeductionEstimate,
+                    'attendance_deduction_estimate' => $attendanceDeductionEstimate,
+                    'total_payroll_deduction_estimate' => $totalPayrollDeductionEstimate,
+                    'estimated_net_salary' => $estimatedNetSalary,
                     'attendance_summary' => $empAttendance,
                     'incomplete_attendance_days' => $empIncompleteDays,
                     'is_system_user' => true,
@@ -262,6 +281,8 @@ class SalaryProcessingService
                 'unpaid_employees_count' => $unpaidEmployeesCount,
                 'total_incomplete_attendance_days' => $totalIncompleteAttendanceDays,
                 'employees_with_incomplete_attendance_count' => $employeesWithIncompleteCount,
+                'total_attendance_deduction_estimate' => number_format($totalAttendanceDeductionEstimate, 2, '.', ''),
+                'is_month_locked' => $isMonthLocked,
             ],
             'payroll_items' => $payrollItems,
             'employees' => $payrollItems,
@@ -495,11 +516,11 @@ class SalaryProcessingService
         return $msg;
     }
 
-    protected function resolveAttendanceSummaryByUser(string $salaryMonth): array
+    protected function resolveAttendanceSummaryWithLock(string $salaryMonth): array
     {
         try {
             if (!\Illuminate\Support\Facades\Schema::hasTable('attendance_records')) {
-                return [];
+                return ['by_user' => [], 'is_month_locked' => false];
             }
 
             $summary = app(\App\Modules\Attendance\Services\AttendanceReportingService::class)
@@ -514,7 +535,13 @@ class SalaryProcessingService
                         'present_days' => $row['present_days'],
                         'late_days' => $row['late_days'],
                         'total_late_minutes' => $row['total_late_minutes'],
+                        'total_early_leave_minutes' => $row['total_early_leave_minutes'] ?? 0,
+                        'total_approved_overtime_minutes' => $row['total_approved_overtime_minutes'] ?? 0,
                         'absent_days' => $row['absent_days'],
+                        'chargeable_absent_days' => $row['chargeable_absent_days'] ?? $row['absent_days'],
+                        'absence_deduction_estimate' => $row['absence_deduction_estimate'] ?? 0.0,
+                        'lateness_deduction_estimate' => $row['lateness_deduction_estimate'] ?? 0.0,
+                        'total_attendance_deduction_estimate' => $row['total_attendance_deduction_estimate'] ?? 0.0,
                         'paid_leave_days' => $row['paid_leave_days'],
                         'unpaid_leave_days' => $row['unpaid_leave_days'],
                         'incomplete_days' => $row['incomplete_days'],
@@ -525,10 +552,18 @@ class SalaryProcessingService
                 }
             }
 
-            return $map;
+            return [
+                'by_user' => $map,
+                'is_month_locked' => (bool) ($summary['month_lock']['is_locked'] ?? false),
+            ];
         } catch (\Throwable $e) {
-            return [];
+            return ['by_user' => [], 'is_month_locked' => false];
         }
+    }
+
+    protected function resolveAttendanceSummaryByUser(string $salaryMonth): array
+    {
+        return $this->resolveAttendanceSummaryWithLock($salaryMonth)['by_user'];
     }
 
     /**

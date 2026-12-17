@@ -6,6 +6,8 @@ use App\Enums\WorkType;
 use App\Models\User;
 use App\Modules\Attendance\Enums\AttendanceStatus;
 use App\Modules\Attendance\Enums\FraudFlagType;
+use App\Modules\Attendance\Models\AttendanceMonthLock;
+use App\Modules\Attendance\Models\AttendancePolicy;
 use App\Modules\Attendance\Models\AttendanceRecord;
 use App\Modules\Leaves\Enums\LeaveDeductionSource;
 use App\Modules\Leaves\Enums\LeaveRequestStatus;
@@ -51,7 +53,7 @@ class AttendanceReportingService
                     $q->orWhere('id', $userId);
                 }
             })
-            ->select(['id', 'name', 'job_title', 'work_type', 'daily_work_hours', 'working_days', 'hire_date']);
+            ->select(['id', 'name', 'job_title', 'work_type', 'daily_work_hours', 'working_days', 'hire_date', 'salary']);
 
         if ($userId) {
             $usersQuery->where('id', $userId);
@@ -83,15 +85,25 @@ class AttendanceReportingService
             ->get()
             ->groupBy('user_id');
 
+        $policy = AttendancePolicy::current();
+        $absenceFactor = (float) ($policy->unexcused_absence_deduction_days ?? 1.0);
+        $lateEnabled = (bool) ($policy->late_deduction_enabled ?? false);
+        $freeLateMinutes = max(0, (int) ($policy->late_monthly_free_minutes ?? 45));
+        $unitMinutes = max(5, (int) ($policy->late_minutes_per_deduction_unit ?? 60));
+        $unitHours = max(0.0, (float) ($policy->late_deduction_unit_hours ?? 1.0));
+
         $rows = [];
         $totals = [
             'employees_count' => $users->count(),
             'total_worked_hours' => 0.0,
             'total_late_minutes' => 0,
+            'total_early_leave_minutes' => 0,
+            'total_approved_overtime_minutes' => 0,
             'total_absent_days' => 0,
             'total_unpaid_leave_days' => 0.0,
             'total_incomplete_days' => 0,
             'total_unresolved_flags' => 0,
+            'total_attendance_deduction_estimate' => 0.0,
         ];
 
         foreach ($users as $emp) {
@@ -172,6 +184,10 @@ class AttendanceReportingService
             })->count();
 
             $totalLateMinutes = (int) $empRecords->sum('late_minutes');
+            $totalEarlyLeaveMinutes = (int) $empRecords->sum('early_leave_minutes');
+            $totalApprovedOvertimeMinutes = (int) $empRecords
+                ->where('overtime_approved', true)
+                ->sum('overtime_minutes');
             $totalWorkedMinutes = (int) $empRecords->sum('worked_minutes');
             $totalWorkedHours = round($totalWorkedMinutes / 60, 2);
             $totalBreakMinutes = (int) $empRecords->sum('break_minutes');
@@ -184,6 +200,31 @@ class AttendanceReportingService
                 : 100;
 
             $totalAbsent = $explicitAbsent + $inferredAbsent;
+            $exemptedAbsentDays = $empRecords
+                ->where('status', AttendanceStatus::ABSENT)
+                ->where('penalty_exempted', true)
+                ->count();
+            $chargeableAbsentDays = max(0, $totalAbsent - $exemptedAbsentDays);
+
+            $nonExemptRecords = $empRecords->where('penalty_exempted', false);
+            $chargeableLateMinutes = (int) $nonExemptRecords->sum('late_minutes');
+            $chargeableEarlyMinutes = (int) $nonExemptRecords->sum('early_leave_minutes');
+            $billableLatenessMinutes = max(0, ($chargeableLateMinutes + $chargeableEarlyMinutes) - $freeLateMinutes);
+
+            $salaryFloat = $emp->salary ? (float) $emp->salary : 0.0;
+            $dailyRate = $salaryFloat > 0 ? ($salaryFloat / 30.0) : 0.0;
+            $hourlyRate = $dailyRate > 0 ? ($dailyRate / max(1.0, (float) $emp->getDailyCapacity())) : 0.0;
+
+            $absenceDeductionEstimate = $dailyRate > 0
+                ? round($chargeableAbsentDays * $absenceFactor * $dailyRate, 2)
+                : 0.0;
+            $latenessDeductionHours = ($lateEnabled && $billableLatenessMinutes > 0)
+                ? round(($billableLatenessMinutes / $unitMinutes) * $unitHours, 2)
+                : 0.0;
+            $latenessDeductionEstimate = ($hourlyRate > 0 && $latenessDeductionHours > 0)
+                ? round($latenessDeductionHours * $hourlyRate, 2)
+                : 0.0;
+            $totalAttendanceDeduction = round($absenceDeductionEstimate + $latenessDeductionEstimate, 2);
 
             $workTypeVal = $emp->work_type instanceof WorkType
                 ? $emp->work_type->value
@@ -201,7 +242,17 @@ class AttendanceReportingService
                 'present_days' => $presentDays,
                 'late_days' => $lateDays,
                 'total_late_minutes' => $totalLateMinutes,
+                'total_early_leave_minutes' => $totalEarlyLeaveMinutes,
+                'total_approved_overtime_minutes' => $totalApprovedOvertimeMinutes,
                 'absent_days' => $totalAbsent,
+                'exempted_absent_days' => $exemptedAbsentDays,
+                'chargeable_absent_days' => $chargeableAbsentDays,
+                'chargeable_late_minutes' => $chargeableLateMinutes,
+                'chargeable_early_leave_minutes' => $chargeableEarlyMinutes,
+                'billable_lateness_minutes' => $billableLatenessMinutes,
+                'absence_deduction_estimate' => $absenceDeductionEstimate,
+                'lateness_deduction_estimate' => $latenessDeductionEstimate,
+                'total_attendance_deduction_estimate' => $totalAttendanceDeduction,
                 'paid_leave_days' => $paidLeaveDays,
                 'unpaid_leave_days' => $unpaidLeaveDays,
                 'incomplete_days' => $incompleteDays,
@@ -215,17 +266,33 @@ class AttendanceReportingService
 
             $totals['total_worked_hours'] = round($totals['total_worked_hours'] + $totalWorkedHours, 2);
             $totals['total_late_minutes'] += $totalLateMinutes;
+            $totals['total_early_leave_minutes'] += $totalEarlyLeaveMinutes;
+            $totals['total_approved_overtime_minutes'] += $totalApprovedOvertimeMinutes;
             $totals['total_absent_days'] += $totalAbsent;
             $totals['total_unpaid_leave_days'] += $unpaidLeaveDays;
             $totals['total_incomplete_days'] += $incompleteDays;
             $totals['total_unresolved_flags'] += $unresolvedFlagsCount;
+            $totals['total_attendance_deduction_estimate'] = round($totals['total_attendance_deduction_estimate'] + $totalAttendanceDeduction, 2);
         }
+
+        $activeLock = AttendanceMonthLock::findActiveForMonth($month);
 
         return [
             'month' => $month,
             'period_start' => $monthStart->toDateString(),
             'period_end' => $monthEnd->toDateString(),
             'holidays_count' => count($holidays),
+            'month_lock' => $activeLock ? [
+                'is_locked' => true,
+                'locked_at' => $activeLock->locked_at,
+                'locked_by' => $activeLock->lockedBy?->only(['id', 'name']),
+                'notes' => $activeLock->notes,
+            ] : [
+                'is_locked' => false,
+                'locked_at' => null,
+                'locked_by' => null,
+                'notes' => null,
+            ],
             'totals' => $totals,
             'employees' => $rows,
         ];

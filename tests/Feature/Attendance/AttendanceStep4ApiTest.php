@@ -12,6 +12,7 @@ use App\Modules\Attendance\Enums\OnsiteVerificationMode;
 use App\Modules\Attendance\Enums\PresenceCheckStatus;
 use App\Modules\Attendance\Models\AttendancePolicy;
 use App\Modules\Attendance\Models\AttendanceRecord;
+use App\Modules\Attendance\Services\WebAuthnVerificationService;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
@@ -72,26 +73,55 @@ class AttendanceStep4ApiTest extends TestCase
         $recordId = (int) $checkInRes->json('data.record.id');
         $deviceId = (int) $checkInRes->json('data.device.id');
 
-        // 3. Bind WebAuthn & list devices
-        $this->postJson("/api/attendance/my-devices/{$deviceId}/webauthn", [
+        // 3. Bind WebAuthn via server-issued challenge & list devices
+        $regChallengeRes = $this->postJson('/api/attendance/webauthn/challenge', [
+            'purpose' => 'register',
+            'device_fingerprint' => 'api-fp-emp-1',
+        ])->assertOk();
+
+        $cnf = getenv('OPENSSL_CONF') ?: 'C:/xampp/php/extras/ssl/openssl.cnf';
+        $ecConfig = ['curve_name' => 'prime256v1', 'private_key_type' => OPENSSL_KEYTYPE_EC];
+        if (file_exists($cnf)) {
+            $ecConfig['config'] = $cnf;
+        }
+        $keyPair = openssl_pkey_new($ecConfig);
+        $pem = openssl_pkey_get_details($keyPair)['key'];
+        $b64Clean = preg_replace('/-----.*?-----|\\s+/', '', $pem);
+        $spkiBase64Url = WebAuthnVerificationService::base64UrlEncode(base64_decode($b64Clean, true));
+        $clientDataJson = WebAuthnVerificationService::base64UrlEncode(json_encode([
+            'type' => 'webauthn.create',
+            'challenge' => $regChallengeRes->json('data.challenge'),
+            'origin' => 'http://localhost',
+        ]));
+
+        $bindRes = $this->postJson("/api/attendance/my-devices/{$deviceId}/webauthn", [
+            'challenge_id' => $regChallengeRes->json('data.challenge_id'),
             'webauthn_credential_id' => 'cred-api-999',
+            'webauthn_public_key' => $spkiBase64Url,
+            'webauthn_public_key_alg' => -7,
+            'client_data_json' => $clientDataJson,
         ])->assertOk()
-            ->assertJsonPath('data.device.webauthn_credential_id', 'cred-api-999');
+            ->assertJsonPath('data.device.webauthn_credential_id', 'cred-api-999')
+            ->assertJsonPath('data.device.has_webauthn_public_key', true);
+        $this->assertArrayNotHasKey('webauthn_public_key', $bindRes->json('data.device'));
 
         $this->getJson('/api/attendance/my-devices')
             ->assertOk()
             ->assertJsonCount(1, 'data.devices');
 
-        // 4. Break start & end
-        $this->postJson('/api/attendance/breaks/start', ['notes' => 'استراحة غداء'])
+        // 4. Break start & end (with bound device header)
+        $this->withHeader('X-Device-Fingerprint', 'api-fp-emp-1')
+            ->postJson('/api/attendance/breaks/start', ['notes' => 'استراحة غداء'])
             ->assertStatus(201);
-        $this->postJson('/api/attendance/breaks/end')->assertOk();
+        $this->withHeader('X-Device-Fingerprint', 'api-fp-emp-1')
+            ->postJson('/api/attendance/breaks/end')->assertOk();
 
         // 5. Heartbeat
-        $this->postJson('/api/attendance/heartbeat', [
-            'is_active' => true,
-            'idle_seconds' => 5,
-        ])->assertOk();
+        $this->withHeader('X-Device-Fingerprint', 'api-fp-emp-1')
+            ->postJson('/api/attendance/heartbeat', [
+                'is_active' => true,
+                'idle_seconds' => 5,
+            ])->assertOk();
 
         // 6. Manager triggers live presence check, employee responds
         Sanctum::actingAs($manager);
@@ -101,13 +131,15 @@ class AttendanceStep4ApiTest extends TestCase
         $challengeCode = $dispatchRes->json('data.presence_check.challenge_code');
 
         Sanctum::actingAs($remoteEmp);
-        $this->postJson("/api/attendance/presence-checks/{$checkId}/respond", [
-            'challenge_code' => $challengeCode,
-        ])->assertOk()
+        $this->withHeader('X-Device-Fingerprint', 'api-fp-emp-1')
+            ->postJson("/api/attendance/presence-checks/{$checkId}/respond", [
+                'challenge_code' => $challengeCode,
+            ])->assertOk()
             ->assertJsonPath('data.presence_check.status', PresenceCheckStatus::CONFIRMED->value);
 
         // 7. Check-out & query my-records
-        $this->postJson('/api/attendance/check-out')->assertOk();
+        $this->withHeader('X-Device-Fingerprint', 'api-fp-emp-1')
+            ->postJson('/api/attendance/check-out')->assertOk();
         $this->getJson('/api/attendance/my-records?month=' . now()->format('Y-m'))
             ->assertOk()
             ->assertJsonPath('data.summary.total_days', 1);

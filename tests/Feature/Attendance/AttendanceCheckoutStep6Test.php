@@ -7,6 +7,8 @@ use App\Enums\WorkType;
 use App\Models\User;
 use App\Modules\Attendance\Database\Seeders\AttendancePermissionSeeder;
 use App\Modules\Attendance\Enums\AttendanceStatus;
+use App\Modules\Attendance\Enums\DeviceStatus;
+use App\Modules\Attendance\Models\AttendanceDevice;
 use App\Modules\Attendance\Models\AttendancePolicy;
 use App\Modules\Attendance\Models\AttendanceRecord;
 use App\Modules\Finance\Services\SalaryProcessingService;
@@ -73,11 +75,18 @@ class AttendanceCheckoutStep6Test extends TestCase
         $this->assertSame(0, (int) ($empRowBefore['attendance_summary']['present_days'] ?? 0));
 
         // Employee submits self-service regularization (designer worked on Photoshop until 17:00)
+        AttendanceDevice::create([
+            'user_id' => $emp->id,
+            'device_fingerprint' => 'fp-payroll-reg-01',
+            'status' => DeviceStatus::APPROVED,
+            'approved_at' => now(),
+        ]);
         Sanctum::actingAs($emp);
-        $this->postJson("/api/attendance/records/{$rec->id}/regularize", [
-            'requested_check_out_at' => '2026-12-10 17:00:00',
-            'regularization_reason' => 'أنهيت التصميم على فوتوشوب الساعة 5:00 مساءً',
-        ])->assertOk()->assertJsonPath('data.auto_approved', true);
+        $this->withHeader('X-Device-Fingerprint', 'fp-payroll-reg-01')
+            ->postJson("/api/attendance/records/{$rec->id}/regularize", [
+                'requested_check_out_at' => '2026-12-10 17:00:00',
+                'regularization_reason' => 'أنهيت التصميم على فوتوشوب الساعة 5:00 مساءً',
+            ])->assertOk()->assertJsonPath('data.auto_approved', true);
 
         $sheetAfter = $salaryService->getMonthlyPayrollSheet('2026-12');
         $empRowAfter = collect($sheetAfter['employees'])->firstWhere('user_id', $emp->id);

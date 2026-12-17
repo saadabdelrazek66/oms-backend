@@ -9,12 +9,14 @@ use App\Modules\Attendance\Models\AttendanceDevice;
 use App\Modules\Attendance\Models\AttendancePresenceCheck;
 use App\Modules\Attendance\Models\AttendanceRecord;
 use App\Modules\Attendance\Requests\CheckInRequest;
+use App\Modules\Attendance\Requests\CheckOutRequest;
 use App\Modules\Attendance\Requests\HeartbeatRequest;
 use App\Modules\Attendance\Requests\RespondPresenceCheckRequest;
 use App\Modules\Attendance\Requests\SubmitCheckoutRegularizationRequest;
 use App\Modules\Attendance\Services\AttendanceClockService;
 use App\Modules\Attendance\Services\AttendanceDeviceService;
 use App\Modules\Attendance\Services\AttendancePresenceService;
+use App\Modules\Attendance\Services\WebAuthnVerificationService;
 use App\Traits\ApiResponseTrait;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -61,11 +63,15 @@ class AttendanceEmployeeController extends Controller
         return $this->successResponse($result, 'تم تسجيل الحضور بنجاح.', 201);
     }
 
-    public function checkOut(Request $request): JsonResponse
+    public function checkOut(CheckOutRequest $request): JsonResponse
     {
-        $record = $this->clockService->checkOut($request->user(), [
+        $validated = $request->validated();
+
+        $record = $this->clockService->checkOut($request->user(), array_merge($validated, [
             'ip' => $request->ip(),
-        ]);
+            'device_fingerprint' => $this->extractDeviceFingerprint($request),
+            'enforce_device' => true,
+        ]));
 
         return $this->successResponse(['record' => $record], 'تم تسجيل الانصراف بنجاح.');
     }
@@ -79,7 +85,13 @@ class AttendanceEmployeeController extends Controller
             $request->user(),
             $record,
             Carbon::parse((string) $validated['requested_check_out_at']),
-            (string) $validated['regularization_reason']
+            (string) $validated['regularization_reason'],
+            null,
+            [
+                'device_fingerprint' => $this->extractDeviceFingerprint($request),
+                'ip' => $request->ip(),
+                'enforce_device' => true,
+            ]
         );
 
         $message = $result['auto_approved']
@@ -99,7 +111,13 @@ class AttendanceEmployeeController extends Controller
 
         $break = $this->clockService->startBreak(
             $request->user(),
-            $validated['notes'] ?? null
+            $validated['notes'] ?? null,
+            null,
+            [
+                'device_fingerprint' => $this->extractDeviceFingerprint($request),
+                'ip' => $request->ip(),
+                'enforce_device' => true,
+            ]
         );
 
         return $this->successResponse(['break' => $break], 'تم بدء الاستراحة بنجاح.', 201);
@@ -107,7 +125,15 @@ class AttendanceEmployeeController extends Controller
 
     public function endBreak(Request $request): JsonResponse
     {
-        $break = $this->clockService->endBreak($request->user());
+        $break = $this->clockService->endBreak(
+            $request->user(),
+            null,
+            [
+                'device_fingerprint' => $this->extractDeviceFingerprint($request),
+                'ip' => $request->ip(),
+                'enforce_device' => true,
+            ]
+        );
 
         return $this->successResponse(['break' => $break], 'تم إنهاء الاستراحة واستئناف العمل.');
     }
@@ -118,6 +144,8 @@ class AttendanceEmployeeController extends Controller
 
         $result = $this->presenceService->recordHeartbeat($request->user(), array_merge($validated, [
             'ip' => $request->ip(),
+            'device_fingerprint' => $this->extractDeviceFingerprint($request),
+            'enforce_device' => true,
         ]));
 
         return $this->successResponse($result, 'تم تحديث إشارة النشاط.');
@@ -132,6 +160,13 @@ class AttendanceEmployeeController extends Controller
         $updated = $this->presenceService->respondToPresenceCheck($request->user(), $check, [
             'challenge_code' => $validated['challenge_code'],
             'webauthn_verified' => $validated['webauthn_verified'] ?? false,
+            'webauthn_credential_id' => $validated['webauthn_credential_id'] ?? null,
+            'webauthn_challenge_id' => $validated['webauthn_challenge_id'] ?? null,
+            'webauthn_client_data_json' => $validated['webauthn_client_data_json'] ?? null,
+            'webauthn_authenticator_data' => $validated['webauthn_authenticator_data'] ?? null,
+            'webauthn_signature' => $validated['webauthn_signature'] ?? null,
+            'device_fingerprint' => $this->extractDeviceFingerprint($request),
+            'enforce_device' => true,
             'ip' => $request->ip(),
         ]);
 
@@ -155,7 +190,7 @@ class AttendanceEmployeeController extends Controller
 
         $query = AttendanceRecord::query()
             ->where('user_id', $request->user()->id)
-            ->with(['device:id,device_label,platform,status', 'breaks', 'fraudFlags', 'presenceChecks']);
+            ->with(['device:id,device_label,platform,status', 'checkOutDevice:id,device_label,platform,status', 'checkInLocation:id,name', 'checkOutLocation:id,name', 'breaks', 'fraudFlags', 'presenceChecks']);
 
         if (!empty($validated['month'])) {
             $monthStart = Carbon::createFromFormat('Y-m', $validated['month'])->startOfMonth();
@@ -176,7 +211,17 @@ class AttendanceEmployeeController extends Controller
             $query->where('status', $validated['status']);
         }
 
-        $summaryRows = (clone $query)->get(['id', 'status', 'worked_minutes', 'late_minutes', 'verification_score']);
+        $summaryRows = (clone $query)->get([
+            'id',
+            'status',
+            'worked_minutes',
+            'break_minutes',
+            'late_minutes',
+            'early_leave_minutes',
+            'overtime_minutes',
+            'overtime_approved',
+            'verification_score',
+        ]);
         $paginator = $query->orderByDesc('work_date')
             ->paginate((int) ($validated['per_page'] ?? 31));
 
@@ -190,7 +235,10 @@ class AttendanceEmployeeController extends Controller
                 })->count(),
                 'late_days' => $summaryRows->where('late_minutes', '>', 0)->count(),
                 'total_worked_minutes' => (int) $summaryRows->sum('worked_minutes'),
+                'total_break_minutes' => (int) $summaryRows->sum('break_minutes'),
                 'total_late_minutes' => (int) $summaryRows->sum('late_minutes'),
+                'total_early_leave_minutes' => (int) $summaryRows->sum('early_leave_minutes'),
+                'total_approved_overtime_minutes' => (int) $summaryRows->where('overtime_approved', true)->sum('overtime_minutes'),
                 'avg_verification_score' => $summaryRows->count() > 0
                     ? (int) round($summaryRows->avg('verification_score'))
                     : 100,
@@ -214,14 +262,41 @@ class AttendanceEmployeeController extends Controller
         return $this->successResponse(['devices' => $devices], 'تم جلب أجهزتك المسجلة بنجاح.');
     }
 
-    public function registerWebAuthn(Request $request, int $id): JsonResponse
+    public function webauthnChallenge(Request $request, WebAuthnVerificationService $webAuthnService): JsonResponse
     {
         $validated = $request->validate([
-            'webauthn_credential_id' => ['required', 'string', 'min:6', 'max:255'],
-            'webauthn_public_key' => ['nullable', 'string', 'max:2000'],
+            'purpose' => ['required', 'string', 'in:register,assertion'],
+            'device_fingerprint' => ['nullable', 'string', 'min:8', 'max:128', 'regex:/^[a-zA-Z0-9._:-]+$/'],
         ], [
+            'purpose.required' => 'نوع التحدي الأمني مطلوب.',
+            'purpose.in' => 'نوع التحدي الأمني غير مدعوم.',
+        ]);
+
+        $fingerprint = $validated['device_fingerprint'] ?? $this->extractDeviceFingerprint($request);
+        $challengePayload = $webAuthnService->issueChallenge(
+            $request->user(),
+            $validated['purpose'],
+            $request->getHost(),
+            $fingerprint
+        );
+
+        return $this->successResponse($challengePayload, 'تم إصدار التحدي الأمني بنجاح.');
+    }
+
+    public function registerWebAuthn(Request $request, int $id, WebAuthnVerificationService $webAuthnService): JsonResponse
+    {
+        $validated = $request->validate([
+            'challenge_id' => ['required', 'string', 'min:10', 'max:120'],
+            'webauthn_credential_id' => ['required', 'string', 'min:6', 'max:255'],
+            'webauthn_public_key' => ['required', 'string', 'min:32', 'max:4096'],
+            'webauthn_public_key_alg' => ['nullable', 'integer', 'in:-7,-257'],
+            'client_data_json' => ['required', 'string', 'min:12', 'max:8192'],
+        ], [
+            'challenge_id.required' => 'معرّف التحدي الأمني مطلوب لربط مفتاح الأمان.',
             'webauthn_credential_id.required' => 'معرّف مفتاح الأمان (WebAuthn) مطلوب.',
             'webauthn_credential_id.min' => 'معرّف مفتاح الأمان غير صالح.',
+            'webauthn_public_key.required' => 'المفتاح العام (Public Key) مطلوب لتوثيق الجهاز.',
+            'client_data_json.required' => 'بيانات المتصفح المشفرة (clientDataJSON) مطلوبة.',
         ]);
 
         $device = AttendanceDevice::query()
@@ -234,12 +309,30 @@ class AttendanceEmployeeController extends Controller
             ]);
         }
 
+        $verified = $webAuthnService->verifyRegistration($request->user(), $validated);
+
         $updated = $this->deviceService->bindWebAuthnCredential(
             $device,
-            $validated['webauthn_credential_id'],
-            $validated['webauthn_public_key'] ?? null
+            $verified['credential_id'],
+            $verified['public_key_pem'],
+            $verified['alg']
         );
 
-        return $this->successResponse(['device' => $updated], 'تم ربط مفتاح الأمان / البصمة (WebAuthn) بالجهاز بنجاح.');
+        return $this->successResponse(['device' => $updated], 'تم ربط وتوثيق مفتاح الأمان / البصمة (WebAuthn) بالجهاز بنجاح.');
+    }
+
+    protected function extractDeviceFingerprint(Request $request): ?string
+    {
+        $headerFp = $request->header('X-Device-Fingerprint');
+        if (is_string($headerFp) && trim($headerFp) !== '') {
+            return trim($headerFp);
+        }
+
+        $bodyFp = $request->input('device_fingerprint');
+        if (is_string($bodyFp) && trim($bodyFp) !== '') {
+            return trim($bodyFp);
+        }
+
+        return null;
     }
 }

@@ -12,6 +12,9 @@ enum FraudFlagType: string
     case IDLE_TIMEOUT = 'idle_timeout';
     case MISSED_PRESENCE_CHECKS = 'missed_presence_checks';
     case OUTSIDE_OFFICE_POLICY = 'outside_office_policy';
+    case MID_SHIFT_OUTSIDE_OFFICE = 'mid_shift_outside_office';
+    case DEVICE_SWITCH_MID_SHIFT = 'device_switch_mid_shift';
+    case EXCESSIVE_BREAK_TIME = 'excessive_break_time';
 
     public function labelAr(): string
     {
@@ -24,6 +27,9 @@ enum FraudFlagType: string
             self::IDLE_TIMEOUT => 'فترة خمول طويلة أثناء الشيفت',
             self::MISSED_PRESENCE_CHECKS => 'تجاهل تنبيهات تأكيد التواجد العشوائية',
             self::OUTSIDE_OFFICE_POLICY => 'محاولة تسجيل خارج نطاق المقر أو الشبكة',
+            self::MID_SHIFT_OUTSIDE_OFFICE => 'خروج عن نطاق المقر أو الشبكة أثناء الشيفت',
+            self::DEVICE_SWITCH_MID_SHIFT => 'تبديل الجهاز أثناء الشيفت عن جهاز الدخول',
+            self::EXCESSIVE_BREAK_TIME => 'تجاوز الحد اليومي المسموح للاستراحات',
         };
     }
 }

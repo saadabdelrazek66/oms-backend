@@ -7,7 +7,9 @@ use App\Enums\WorkType;
 use App\Models\User;
 use App\Modules\Attendance\Database\Seeders\AttendancePermissionSeeder;
 use App\Modules\Attendance\Enums\AttendanceStatus;
+use App\Modules\Attendance\Enums\DeviceStatus;
 use App\Modules\Attendance\Enums\RegularizationStatus;
+use App\Modules\Attendance\Models\AttendanceDevice;
 use App\Modules\Attendance\Models\AttendancePolicy;
 use App\Modules\Attendance\Models\AttendanceRecord;
 use App\Modules\Attendance\Services\AttendanceMaintenanceService;
@@ -76,11 +78,18 @@ class AttendanceCheckoutStep3Test extends TestCase
         ]);
 
         Sanctum::actingAs($emp);
+        AttendanceDevice::create([
+            'user_id' => $emp->id,
+            'device_fingerprint' => 'fp-reg-checkout-01',
+            'status' => DeviceStatus::APPROVED,
+            'approved_at' => now(),
+        ]);
 
-        $res2 = $this->postJson("/api/attendance/records/{$rec2->id}/regularize", [
-            'requested_check_out_at' => '2026-12-10 17:10:00',
-            'regularization_reason' => 'كنت أعمل على تصميم فوتوشوب وغادرت بعد الإغلاق',
-        ])->assertOk();
+        $res2 = $this->withHeader('X-Device-Fingerprint', 'fp-reg-checkout-01')
+            ->postJson("/api/attendance/records/{$rec2->id}/regularize", [
+                'requested_check_out_at' => '2026-12-10 17:10:00',
+                'regularization_reason' => 'كنت أعمل على تصميم فوتوشوب وغادرت بعد الإغلاق',
+            ])->assertOk();
 
         $res2->assertJsonPath('data.auto_approved', true)
             ->assertJsonPath('data.record.status', AttendanceStatus::PRESENT->value)
@@ -99,10 +108,11 @@ class AttendanceCheckoutStep3Test extends TestCase
             'status' => AttendanceStatus::INCOMPLETE,
         ]);
 
-        $res3 = $this->postJson("/api/attendance/records/{$rec3->id}/regularize", [
-            'requested_check_out_at' => '2026-12-12 17:05:00',
-            'regularization_reason' => 'نسيان تسجيل الانصراف بعد انتهاء الاجتماع',
-        ])->assertOk();
+        $res3 = $this->withHeader('X-Device-Fingerprint', 'fp-reg-checkout-01')
+            ->postJson("/api/attendance/records/{$rec3->id}/regularize", [
+                'requested_check_out_at' => '2026-12-12 17:05:00',
+                'regularization_reason' => 'نسيان تسجيل الانصراف بعد انتهاء الاجتماع',
+            ])->assertOk();
 
         $res3->assertJsonPath('data.auto_approved', false)
             ->assertJsonPath('data.record.status', AttendanceStatus::INCOMPLETE->value)
@@ -137,12 +147,19 @@ class AttendanceCheckoutStep3Test extends TestCase
         ]);
 
         Sanctum::actingAs($emp);
+        AttendanceDevice::create([
+            'user_id' => $emp->id,
+            'device_fingerprint' => 'fp-reg-checkout-02',
+            'status' => DeviceStatus::APPROVED,
+            'approved_at' => now(),
+        ]);
 
         // Requesting 22:00 (5h overtime) with no verified work past 17:00 -> routes to PENDING manager review
-        $res = $this->postJson("/api/attendance/records/{$rec->id}/regularize", [
-            'requested_check_out_at' => '2026-12-12 22:00:00',
-            'regularization_reason' => 'عملت وقتاً إضافياً حتى العاشرة مساءً',
-        ])->assertOk();
+        $res = $this->withHeader('X-Device-Fingerprint', 'fp-reg-checkout-02')
+            ->postJson("/api/attendance/records/{$rec->id}/regularize", [
+                'requested_check_out_at' => '2026-12-12 22:00:00',
+                'regularization_reason' => 'عملت وقتاً إضافياً حتى العاشرة مساءً',
+            ])->assertOk();
 
         $res->assertJsonPath('data.auto_approved', false)
             ->assertJsonPath('data.record.regularization_status', RegularizationStatus::PENDING->value);
@@ -168,11 +185,18 @@ class AttendanceCheckoutStep3Test extends TestCase
 
         // Pagehide heartbeat updates last_heartbeat_at without inflating idle_minutes
         Sanctum::actingAs($emp);
-        $this->postJson('/api/attendance/heartbeat', [
-            'event_type' => 'pagehide',
-            'is_active' => true,
-            'idle_seconds' => 0,
-        ])->assertOk();
+        AttendanceDevice::create([
+            'user_id' => $emp->id,
+            'device_fingerprint' => 'fp-reg-checkout-03',
+            'status' => DeviceStatus::APPROVED,
+            'approved_at' => now(),
+        ]);
+        $this->withHeader('X-Device-Fingerprint', 'fp-reg-checkout-03')
+            ->postJson('/api/attendance/heartbeat', [
+                'event_type' => 'pagehide',
+                'is_active' => true,
+                'idle_seconds' => 0,
+            ])->assertOk();
         $this->assertNotNull($openToday->fresh()->last_heartbeat_at);
         $this->assertSame(0, (int) $openToday->fresh()->idle_minutes);
 

@@ -20,6 +20,11 @@ Schedule::command('subscriptions:check-expiries --queue')
     ->timezone((string) config('subscriptions.scheduler.timezone', 'Africa/Cairo'))
     ->withoutOverlapping();
 
+Schedule::command('attendance:dispatch-presence --scheduled')
+    ->everyFiveMinutes()
+    ->timezone((string) config('subscriptions.scheduler.timezone', 'Africa/Cairo'))
+    ->withoutOverlapping();
+
 Schedule::command('attendance:sweep --close-only')
     ->hourly()
     ->timezone((string) config('subscriptions.scheduler.timezone', 'Africa/Cairo'))

@@ -27,6 +27,8 @@ class UpdateAttendancePolicyRequest extends FormRequest
         }
 
         foreach ([
+            'enforce_onsite_location_on_checkout',
+            'late_deduction_enabled',
             'require_device_binding',
             'auto_approve_first_device',
             'require_webauthn_for_remote',
@@ -68,7 +70,16 @@ class UpdateAttendancePolicyRequest extends FormRequest
             'allowed_office_ips' => ['sometimes', 'array', 'max:50'],
             'allowed_office_ips.*' => ['string', 'max:64'],
             'onsite_verification_mode' => ['sometimes', Rule::enum(OnsiteVerificationMode::class)],
+            'enforce_onsite_location_on_checkout' => ['sometimes', 'boolean'],
             'grace_minutes' => ['sometimes', 'integer', 'min:0', 'max:' . ($limits['max_grace_minutes'] ?? 120)],
+            'early_leave_grace_minutes' => ['sometimes', 'integer', 'min:0', 'max:120'],
+            'max_break_minutes_per_day' => ['sometimes', 'integer', 'min:0', 'max:240'],
+            'overtime_threshold_minutes' => ['sometimes', 'integer', 'min:0', 'max:180'],
+            'unexcused_absence_deduction_days' => ['sometimes', 'numeric', 'min:0', 'max:3'],
+            'late_deduction_enabled' => ['sometimes', 'boolean'],
+            'late_monthly_free_minutes' => ['sometimes', 'integer', 'min:0', 'max:600'],
+            'late_minutes_per_deduction_unit' => ['sometimes', 'integer', 'min:5', 'max:480'],
+            'late_deduction_unit_hours' => ['sometimes', 'numeric', 'min:0', 'max:8'],
             'require_device_binding' => ['sometimes', 'boolean'],
             'auto_approve_first_device' => ['sometimes', 'boolean'],
             'require_webauthn_for_remote' => ['sometimes', 'boolean'],

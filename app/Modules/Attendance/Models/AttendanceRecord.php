@@ -23,12 +23,19 @@ class AttendanceRecord extends Model
         'check_in_at',
         'check_out_at',
         'device_id',
+        'check_out_device_id',
+        'check_in_location_id',
+        'check_out_location_id',
         'check_in_ip',
         'check_out_ip',
         'check_in_lat',
         'check_in_lng',
+        'check_out_lat',
+        'check_out_lng',
         'gps_accuracy_meters',
+        'check_out_gps_accuracy_meters',
         'distance_from_office_meters',
+        'check_out_distance_meters',
         'verification_method',
         'webauthn_verified',
         'last_heartbeat_at',
@@ -39,6 +46,11 @@ class AttendanceRecord extends Model
         'break_minutes',
         'worked_minutes',
         'late_minutes',
+        'early_leave_minutes',
+        'overtime_minutes',
+        'overtime_approved',
+        'penalty_exempted',
+        'penalty_exemption_reason',
         'verification_score',
         'status',
         'leave_request_id',
@@ -59,8 +71,12 @@ class AttendanceRecord extends Model
         'check_out_at' => 'datetime',
         'check_in_lat' => 'float',
         'check_in_lng' => 'float',
+        'check_out_lat' => 'float',
+        'check_out_lng' => 'float',
         'gps_accuracy_meters' => 'integer',
+        'check_out_gps_accuracy_meters' => 'integer',
         'distance_from_office_meters' => 'integer',
+        'check_out_distance_meters' => 'integer',
         'webauthn_verified' => 'boolean',
         'last_heartbeat_at' => 'datetime',
         'last_activity_at' => 'datetime',
@@ -70,6 +86,10 @@ class AttendanceRecord extends Model
         'break_minutes' => 'integer',
         'worked_minutes' => 'integer',
         'late_minutes' => 'integer',
+        'early_leave_minutes' => 'integer',
+        'overtime_minutes' => 'integer',
+        'overtime_approved' => 'boolean',
+        'penalty_exempted' => 'boolean',
         'verification_score' => 'integer',
         'status' => AttendanceStatus::class,
         'resolved_at' => 'datetime',
@@ -87,6 +107,21 @@ class AttendanceRecord extends Model
     public function device(): BelongsTo
     {
         return $this->belongsTo(AttendanceDevice::class, 'device_id');
+    }
+
+    public function checkOutDevice(): BelongsTo
+    {
+        return $this->belongsTo(AttendanceDevice::class, 'check_out_device_id');
+    }
+
+    public function checkInLocation(): BelongsTo
+    {
+        return $this->belongsTo(AttendanceLocation::class, 'check_in_location_id');
+    }
+
+    public function checkOutLocation(): BelongsTo
+    {
+        return $this->belongsTo(AttendanceLocation::class, 'check_out_location_id');
     }
 
     public function leaveRequest(): BelongsTo

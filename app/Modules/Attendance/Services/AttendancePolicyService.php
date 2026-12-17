@@ -48,6 +48,11 @@ class AttendancePolicyService
                 'نطاق المقر الجغرافي',
             ],
             'grace_minutes' => [0, $limits['max_grace_minutes'] ?? 120, 'فترة السماح للتأخير'],
+            'early_leave_grace_minutes' => [0, 120, 'فترة السماح للانصراف المبكر'],
+            'max_break_minutes_per_day' => [0, 240, 'الحد اليومي للاستراحات'],
+            'overtime_threshold_minutes' => [0, 180, 'حد احتساب الوقت الإضافي'],
+            'late_monthly_free_minutes' => [0, 600, 'رصيد دقائق التأخير المجاني شهرياً'],
+            'late_minutes_per_deduction_unit' => [5, 480, 'وحدة احتساب خصم التأخير'],
             'remote_presence_checks_count' => [
                 0,
                 $limits['max_presence_checks_per_day'] ?? 6,

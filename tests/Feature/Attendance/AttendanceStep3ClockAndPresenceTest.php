@@ -5,14 +5,17 @@ namespace Tests\Feature\Attendance;
 use App\Enums\WorkType;
 use App\Models\User;
 use App\Modules\Attendance\Enums\AttendanceStatus;
+use App\Modules\Attendance\Enums\DeviceStatus;
 use App\Modules\Attendance\Enums\FraudFlagType;
 use App\Modules\Attendance\Enums\OnsiteVerificationMode;
 use App\Modules\Attendance\Enums\PresenceCheckStatus;
+use App\Modules\Attendance\Models\AttendanceDevice;
 use App\Modules\Attendance\Models\AttendanceFraudFlag;
 use App\Modules\Attendance\Models\AttendancePolicy;
 use App\Modules\Attendance\Services\AttendanceAntiFraudService;
 use App\Modules\Attendance\Services\AttendanceClockService;
 use App\Modules\Attendance\Services\AttendancePresenceService;
+use App\Modules\Attendance\Services\WebAuthnVerificationService;
 use App\Modules\Leaves\Enums\HalfDayPeriod;
 use App\Modules\Leaves\Enums\LeaveDeductionSource;
 use App\Modules\Leaves\Enums\LeaveRequestStatus;
@@ -214,6 +217,19 @@ class AttendanceStep3ClockAndPresenceTest extends TestCase
             'working_days' => ['monday', 'tuesday', 'wednesday', 'thursday', 'sunday'],
         ]);
 
+        // Bind real ECDSA P-256 keypair onto approved remote device
+        $ec = $this->createEcKeyPair();
+        AttendanceDevice::create([
+            'user_id' => $remoteUser->id,
+            'device_fingerprint' => 'fp-remote-1',
+            'status' => DeviceStatus::APPROVED,
+            'approved_at' => now(),
+            'webauthn_credential_id' => 'cred-xyz-001',
+            'webauthn_public_key' => $ec['pem'],
+            'webauthn_public_key_alg' => -7,
+            'webauthn_sign_count' => 0,
+        ]);
+
         // Blocked if WebAuthn required and missing
         try {
             $this->clockService->checkIn($remoteUser, [
@@ -226,13 +242,12 @@ class AttendanceStep3ClockAndPresenceTest extends TestCase
             $this->assertArrayHasKey('webauthn_verified', $e->errors());
         }
 
-        // Check in with WebAuthn verified
-        $res = $this->clockService->checkIn($remoteUser, [
+        // Check in with cryptographic WebAuthn assertion
+        $checkInAssertion = $this->buildSignedAssertion($remoteUser, 'fp-remote-1', 'cred-xyz-001', $ec['key'], 1);
+        $res = $this->clockService->checkIn($remoteUser, array_merge([
             'device_fingerprint' => 'fp-remote-1',
             'ip' => '156.200.10.2',
-            'webauthn_verified' => true,
-            'webauthn_credential_id' => 'cred-xyz-001',
-        ], Carbon::parse('2026-12-06 09:05:00'));
+        ], $checkInAssertion), Carbon::parse('2026-12-06 09:05:00'));
 
         $record = $res['record'];
         $this->assertTrue($record->webauthn_verified);
@@ -262,11 +277,11 @@ class AttendanceStep3ClockAndPresenceTest extends TestCase
             $policy,
             Carbon::parse('2026-12-06 10:00:00')
         );
-        $confirmed = $this->presenceService->respondToPresenceCheck($remoteUser, $check1, [
+        $presenceAssertion = $this->buildSignedAssertion($remoteUser, 'fp-remote-1', 'cred-xyz-001', $ec['key'], 2);
+        $confirmed = $this->presenceService->respondToPresenceCheck($remoteUser, $check1, array_merge([
             'challenge_code' => $check1->challenge_code,
-            'webauthn_verified' => true,
             'ip' => '156.200.10.2',
-        ], Carbon::parse('2026-12-06 10:03:00'));
+        ], $presenceAssertion), Carbon::parse('2026-12-06 10:03:00'));
         $this->assertSame(PresenceCheckStatus::CONFIRMED, $confirmed->status);
 
         // Dispatch 2nd presence check & let it expire -> MISSED + MISSED_PRESENCE_CHECKS flag
@@ -299,11 +314,22 @@ class AttendanceStep3ClockAndPresenceTest extends TestCase
             'working_days' => ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'],
         ]);
 
-        $res = $this->clockService->checkIn($employee, [
+        $ec = $this->createEcKeyPair();
+        AttendanceDevice::create([
+            'user_id' => $employee->id,
+            'device_fingerprint' => 'fp-legacy-idle-1',
+            'status' => DeviceStatus::APPROVED,
+            'approved_at' => now(),
+            'webauthn_credential_id' => 'cred-legacy-idle-1',
+            'webauthn_public_key' => $ec['pem'],
+            'webauthn_public_key_alg' => -7,
+            'webauthn_sign_count' => 0,
+        ]);
+
+        $res = $this->clockService->checkIn($employee, array_merge([
             'device_fingerprint' => 'fp-legacy-idle-1',
             'ip' => '156.200.10.9',
-            'webauthn_verified' => true,
-        ], Carbon::today()->setTime(9, 0));
+        ], $this->buildSignedAssertion($employee, 'fp-legacy-idle-1', 'cred-legacy-idle-1', $ec['key'], 1)), Carbon::today()->setTime(9, 0));
 
         $record = $res['record'];
         $record->forceFill(['idle_minutes' => 40, 'verification_score' => 85])->save();
@@ -341,5 +367,39 @@ class AttendanceStep3ClockAndPresenceTest extends TestCase
         $this->assertNotNull($empEntry);
         $this->assertSame(0, (int) $empEntry['record']['idle_minutes']);
         $this->assertSame(0, (int) $empEntry['unresolved_flags_count']);
+    }
+
+    private function createEcKeyPair(): array
+    {
+        $cnf = getenv('OPENSSL_CONF') ?: 'C:/xampp/php/extras/ssl/openssl.cnf';
+        $config = ['curve_name' => 'prime256v1', 'private_key_type' => OPENSSL_KEYTYPE_EC];
+        if (file_exists($cnf)) {
+            $config['config'] = $cnf;
+        }
+        $key = openssl_pkey_new($config);
+        $pem = openssl_pkey_get_details($key)['key'];
+        return ['key' => $key, 'pem' => $pem];
+    }
+
+    private function buildSignedAssertion(User $user, string $fingerprint, string $credId, mixed $privateKey, int $signCount): array
+    {
+        $challengeData = app(WebAuthnVerificationService::class)->issueChallenge($user, 'assertion', 'localhost', $fingerprint);
+        $clientDataRaw = json_encode([
+            'type' => 'webauthn.get',
+            'challenge' => $challengeData['challenge'],
+            'origin' => 'http://localhost',
+        ]);
+        $authDataRaw = hash('sha256', 'localhost', true) . "\x01" . pack('N', $signCount);
+        $signedBytes = $authDataRaw . hash('sha256', $clientDataRaw, true);
+        openssl_sign($signedBytes, $signatureRaw, $privateKey, OPENSSL_ALGO_SHA256);
+
+        return [
+            'webauthn_verified' => true,
+            'webauthn_challenge_id' => $challengeData['challenge_id'],
+            'webauthn_credential_id' => $credId,
+            'webauthn_client_data_json' => WebAuthnVerificationService::base64UrlEncode($clientDataRaw),
+            'webauthn_authenticator_data' => WebAuthnVerificationService::base64UrlEncode($authDataRaw),
+            'webauthn_signature' => WebAuthnVerificationService::base64UrlEncode($signatureRaw),
+        ];
     }
 }

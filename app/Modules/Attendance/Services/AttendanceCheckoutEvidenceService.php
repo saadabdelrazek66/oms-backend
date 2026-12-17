@@ -4,6 +4,7 @@ namespace App\Modules\Attendance\Services;
 
 use App\Modules\Attendance\Enums\PresenceCheckStatus;
 use App\Modules\Attendance\Models\AttendanceRecord;
+use App\Modules\Leaves\Enums\HalfDayPeriod;
 use App\Services\SettingService;
 use Carbon\Carbon;
 use Spatie\Activitylog\Models\Activity;
@@ -45,7 +46,49 @@ class AttendanceCheckoutEvidenceService
             $shiftEnd->addDay();
         }
 
+        $leave = $record->relationLoaded('leaveRequest') ? $record->leaveRequest : $record->leaveRequest()->first();
+        if ($leave && $leave->is_half_day && $leave->half_day_period === HalfDayPeriod::AFTERNOON && $user) {
+            $halfMinutes = (int) round(($user->getDailyCapacity() / 2.0) * 60);
+            $shiftEnd->subMinutes($halfMinutes);
+            if ($shiftEnd->lt($shiftStart)) {
+                $shiftEnd = $shiftStart->copy();
+            }
+        }
+
         return $shiftEnd;
+    }
+
+    /**
+     * Compute the employee's expected shift start datetime accounting for approved morning half-day leave.
+     */
+    public function computeExpectedShiftStartAt(AttendanceRecord $record): ?Carbon
+    {
+        if (!$record->work_date) {
+            return null;
+        }
+
+        $workDate = $record->work_date instanceof Carbon
+            ? $record->work_date->toDateString()
+            : Carbon::parse((string) $record->work_date)->toDateString();
+
+        $defaultStart = '09:00:00';
+        try {
+            $defaultStart = (string) app(SettingService::class)->get('default_work_start_time', $defaultStart);
+        } catch (\Throwable) {
+            // Safe fallback
+        }
+
+        $user = $record->relationLoaded('user') ? $record->user : $record->user()->first();
+        $startTime = $this->normalizeTime($record->expected_start_time ?: $user?->work_start_time ?: $defaultStart, '09:00:00');
+        $shiftStart = Carbon::parse("{$workDate} {$startTime}");
+
+        $leave = $record->relationLoaded('leaveRequest') ? $record->leaveRequest : $record->leaveRequest()->first();
+        if ($leave && $leave->is_half_day && $leave->half_day_period === HalfDayPeriod::MORNING && $user) {
+            $halfMinutes = (int) round(($user->getDailyCapacity() / 2.0) * 60);
+            $shiftStart->addMinutes($halfMinutes);
+        }
+
+        return $shiftStart;
     }
 
     /**

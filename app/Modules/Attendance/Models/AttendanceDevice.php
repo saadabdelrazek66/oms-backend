@@ -20,6 +20,8 @@ class AttendanceDevice extends Model
         'platform',
         'webauthn_credential_id',
         'webauthn_public_key',
+        'webauthn_public_key_alg',
+        'webauthn_sign_count',
         'status',
         'approved_by',
         'approved_at',
@@ -27,8 +29,23 @@ class AttendanceDevice extends Model
         'last_ip',
     ];
 
+    protected $hidden = [
+        'webauthn_public_key',
+    ];
+
+    protected $appends = [
+        'has_webauthn_public_key',
+    ];
+
+    public function getHasWebauthnPublicKeyAttribute(): bool
+    {
+        return !empty($this->webauthn_credential_id) && !empty($this->webauthn_public_key);
+    }
+
     protected $casts = [
         'status' => DeviceStatus::class,
+        'webauthn_public_key_alg' => 'integer',
+        'webauthn_sign_count' => 'integer',
         'approved_at' => 'datetime',
         'last_used_at' => 'datetime',
     ];

@@ -34,6 +34,9 @@ class ResolveAttendanceRecordRequest extends FormRequest
         if ($this->has('resolution_notes') && is_string($this->input('resolution_notes'))) {
             $updates['resolution_notes'] = trim($this->input('resolution_notes'));
         }
+        if ($this->has('penalty_exemption_reason') && is_string($this->input('penalty_exemption_reason'))) {
+            $updates['penalty_exemption_reason'] = trim($this->input('penalty_exemption_reason'));
+        }
         if (!empty($updates)) {
             $this->merge($updates);
         }
@@ -46,6 +49,9 @@ class ResolveAttendanceRecordRequest extends FormRequest
             'status' => ['nullable', Rule::enum(AttendanceStatus::class)],
             'resolution_type' => ['required', 'string', Rule::in(self::RESOLUTION_TYPES)],
             'resolution_notes' => ['nullable', 'string', 'max:500'],
+            'overtime_approved' => ['nullable', 'boolean'],
+            'penalty_exempted' => ['nullable', 'boolean'],
+            'penalty_exemption_reason' => ['nullable', 'string', 'max:255'],
         ];
     }
 

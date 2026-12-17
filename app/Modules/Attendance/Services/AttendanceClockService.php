@@ -7,9 +7,11 @@ use App\Enums\WorkType;
 use App\Models\User;
 use App\Modules\Attendance\Enums\AttendanceStatus;
 use App\Modules\Attendance\Enums\DeviceStatus;
+use App\Modules\Attendance\Enums\FraudFlagType;
 use App\Modules\Attendance\Enums\PresenceCheckStatus;
 use App\Modules\Attendance\Enums\RegularizationStatus;
 use App\Modules\Attendance\Models\AttendanceBreak;
+use App\Modules\Attendance\Models\AttendanceMonthLock;
 use App\Modules\Attendance\Models\AttendancePolicy;
 use App\Modules\Attendance\Models\AttendanceRecord;
 use App\Modules\Leaves\Enums\HalfDayPeriod;
@@ -32,7 +34,8 @@ class AttendanceClockService
         protected AttendanceAntiFraudService $antiFraudService,
         protected AttendancePresenceService $presenceService,
         protected AttendanceCheckoutEvidenceService $evidenceService,
-        protected LeaveCalculatorService $leaveCalculatorService
+        protected LeaveCalculatorService $leaveCalculatorService,
+        protected WebAuthnVerificationService $webAuthnService
     ) {}
 
     /**
@@ -181,6 +184,9 @@ class AttendanceClockService
                 'idle_threshold_minutes' => (int) $policy->idle_threshold_minutes,
                 'remote_presence_checks_enabled' => (bool) $policy->remote_presence_checks_enabled,
                 'grace_minutes' => (int) $policy->grace_minutes,
+                'early_leave_grace_minutes' => (int) ($policy->early_leave_grace_minutes ?? 10),
+                'max_break_minutes_per_day' => (int) ($policy->max_break_minutes_per_day ?? 60),
+                'overtime_threshold_minutes' => (int) ($policy->overtime_threshold_minutes ?? 15),
                 'monthly_forgot_checkout_allowance' => $monthlyAllowance,
                 'checkout_reminder_enabled' => (bool) ($policy->checkout_reminder_enabled ?? true),
                 'checkout_reminder_delay_minutes' => (int) ($policy->checkout_reminder_delay_minutes ?? 20),
@@ -218,6 +224,8 @@ class AttendanceClockService
     {
         $now = $at ? $at->copy() : now();
         $workDate = $now->toDateString();
+        AttendanceMonthLock::assertUnlockedForDate($workDate, $user->id);
+
         $policy = AttendancePolicy::current();
 
         $approvedLeave = $this->findApprovedLeaveForDate($user->id, $workDate);
@@ -262,24 +270,28 @@ class AttendanceClockService
             ? $user->work_type->value
             : (string) ($user->work_type ?: WorkType::ONSITE->value);
 
-        $webauthnVerified = (bool) ($payload['webauthn_verified'] ?? false);
-        $submittedCredId = isset($payload['webauthn_credential_id'])
-            ? trim((string) $payload['webauthn_credential_id'])
-            : null;
-        $storedCredId = $deviceResolution['device']->webauthn_credential_id;
+        $requestedWebAuthn = (bool) ($payload['webauthn_verified'] ?? false);
+        $hasAssertion = !empty($payload['webauthn_signature'])
+            || !empty($payload['webauthn_challenge_id'])
+            || !empty($payload['webauthn_client_data_json'])
+            || !empty($payload['webauthn_authenticator_data']);
 
-        if ($workType === WorkType::REMOTE->value && $policy->require_webauthn_for_remote) {
-            if (!$webauthnVerified || !$submittedCredId) {
-                throw ValidationException::withMessages([
-                    'webauthn_verified' => ['سياسة العمل عن بُعد تتطلب التحقق بالبصمة أو مفتاح الأمان (WebAuthn) لتسجيل الحضور.'],
-                ]);
-            }
+        if ($workType === WorkType::REMOTE->value && $policy->require_webauthn_for_remote && !$requestedWebAuthn && !$hasAssertion) {
+            throw ValidationException::withMessages([
+                'webauthn_verified' => ['سياسة العمل عن بُعد تتطلب التحقق بالبصمة أو مفتاح الأمان (WebAuthn) لتسجيل الحضور.'],
+            ]);
+        }
 
-            if ($storedCredId && $storedCredId !== $submittedCredId) {
-                throw ValidationException::withMessages([
-                    'webauthn_credential_id' => ['مفتاح الأمان المستخدم لا يطابق المفتاح المربوط بهذا الجهاز.'],
-                ]);
-            }
+        $webauthnVerified = false;
+        if (($workType === WorkType::REMOTE->value && $policy->require_webauthn_for_remote) || $requestedWebAuthn || $hasAssertion) {
+            $this->webAuthnService->verifyAssertion($deviceResolution['device'], $user, [
+                'challenge_id' => $payload['webauthn_challenge_id'] ?? null,
+                'credential_id' => $payload['webauthn_credential_id'] ?? null,
+                'client_data_json' => $payload['webauthn_client_data_json'] ?? null,
+                'authenticator_data' => $payload['webauthn_authenticator_data'] ?? null,
+                'signature' => $payload['webauthn_signature'] ?? null,
+            ]);
+            $webauthnVerified = true;
         }
 
         $lat = isset($payload['lat']) && $payload['lat'] !== '' ? (float) $payload['lat'] : null;
@@ -339,9 +351,20 @@ class AttendanceClockService
             $status,
             $approvedLeave,
             $policy,
-            $onsiteResult,
-            $existingRecord
+            $onsiteResult
         ) {
+            $lockedExisting = AttendanceRecord::query()
+                ->where('user_id', $user->id)
+                ->whereDate('work_date', $workDate)
+                ->lockForUpdate()
+                ->first();
+
+            if ($lockedExisting && $lockedExisting->check_in_at) {
+                throw ValidationException::withMessages([
+                    'check_in' => ['تم تسجيل حضورك لهذا اليوم مسبقاً.'],
+                ]);
+            }
+
             $attributes = [
                 'user_id' => $user->id,
                 'work_date' => $workDate,
@@ -355,19 +378,23 @@ class AttendanceClockService
                 'check_in_lng' => $lng,
                 'gps_accuracy_meters' => $accuracy,
                 'distance_from_office_meters' => $distanceMeters,
+                'check_in_location_id' => $onsiteResult['location_id'] ?? null,
                 'verification_method' => $verificationMethod,
                 'webauthn_verified' => $webauthnVerified,
                 'last_heartbeat_at' => $now,
                 'last_activity_at' => $now,
                 'late_minutes' => $lateMinutes,
+                'early_leave_minutes' => 0,
+                'overtime_minutes' => 0,
+                'overtime_approved' => false,
                 'verification_score' => 100,
                 'status' => $status,
                 'leave_request_id' => $approvedLeave?->id,
             ];
 
-            if ($existingRecord) {
-                $existingRecord->forceFill($attributes)->save();
-                $record = $existingRecord;
+            if ($lockedExisting) {
+                $lockedExisting->forceFill($attributes)->save();
+                $record = $lockedExisting;
             } else {
                 $record = AttendanceRecord::create($attributes);
             }
@@ -379,7 +406,7 @@ class AttendanceClockService
             ]);
 
             return [
-                'record' => $record->fresh(['device', 'breaks', 'presenceChecks', 'fraudFlags']),
+                'record' => $record->fresh(['device', 'checkInLocation:id,name', 'checkOutLocation:id,name', 'breaks', 'presenceChecks', 'fraudFlags']),
                 'flags' => $flags,
                 'device' => $deviceResolution['device'],
             ];
@@ -389,10 +416,23 @@ class AttendanceClockService
     /**
      * Start an explicit break period during an active shift.
      */
-    public function startBreak(User $user, ?string $notes = null, ?Carbon $at = null): AttendanceBreak
+    public function startBreak(User $user, ?string $notes = null, ?Carbon $at = null, array $deviceContext = []): AttendanceBreak
     {
         $now = $at ? $at->copy() : now();
         $record = $this->requireActiveOpenRecord($user->id, $now);
+
+        if (($deviceContext['enforce_device'] ?? false) || !empty($deviceContext['device_fingerprint'])) {
+            $this->deviceService->verifyActiveSessionDevice(
+                $user,
+                $record,
+                AttendancePolicy::current(),
+                $deviceContext['device_fingerprint'] ?? null,
+                $this->antiFraudService,
+                'بدء الاستراحة',
+                $deviceContext['ip'] ?? null,
+                true
+            );
+        }
 
         $openBreak = $record->breaks()->whereNull('ended_at')->first();
         if ($openBreak) {
@@ -417,10 +457,23 @@ class AttendanceClockService
     /**
      * End the active break and update cumulative break_minutes on the shift record.
      */
-    public function endBreak(User $user, ?Carbon $at = null): AttendanceBreak
+    public function endBreak(User $user, ?Carbon $at = null, array $deviceContext = []): AttendanceBreak
     {
         $now = $at ? $at->copy() : now();
         $record = $this->requireActiveOpenRecord($user->id, $now);
+
+        if (($deviceContext['enforce_device'] ?? false) || !empty($deviceContext['device_fingerprint'])) {
+            $this->deviceService->verifyActiveSessionDevice(
+                $user,
+                $record,
+                AttendancePolicy::current(),
+                $deviceContext['device_fingerprint'] ?? null,
+                $this->antiFraudService,
+                'إنهاء الاستراحة',
+                $deviceContext['ip'] ?? null,
+                true
+            );
+        }
 
         $openBreak = $record->breaks()->whereNull('ended_at')->latest('started_at')->first();
         if (!$openBreak) {
@@ -442,6 +495,8 @@ class AttendanceClockService
                 'last_verified_work_at' => $now,
             ])->save();
 
+            $this->enforceBreakAllowance($record, $totalBreakMinutes, AttendancePolicy::current());
+
             return $openBreak->fresh();
         });
     }
@@ -454,12 +509,69 @@ class AttendanceClockService
     {
         $now = $at ? $at->copy() : now();
         $record = $this->requireActiveOpenRecord($user->id, $now);
+        $policy = AttendancePolicy::current();
 
-        return DB::transaction(function () use ($record, $payload, $now) {
+        $checkOutDevice = null;
+        if (($payload['enforce_device'] ?? false) || !empty($payload['device_fingerprint'])) {
+            $checkOutDevice = $this->deviceService->verifyActiveSessionDevice(
+                $user,
+                $record,
+                $policy,
+                $payload['device_fingerprint'] ?? null,
+                $this->antiFraudService,
+                'تسجيل الانصراف',
+                $payload['ip'] ?? $record->check_out_ip,
+                true
+            );
+        }
+
+        $lat = isset($payload['lat']) && $payload['lat'] !== '' ? (float) $payload['lat'] : null;
+        $lng = isset($payload['lng']) && $payload['lng'] !== '' ? (float) $payload['lng'] : null;
+        $accuracy = isset($payload['gps_accuracy_meters']) && $payload['gps_accuracy_meters'] !== ''
+            ? (int) $payload['gps_accuracy_meters']
+            : null;
+        $ip = $payload['ip'] ?? $record->check_out_ip;
+
+        $checkoutGeoAttributes = [
+            'check_out_lat' => $lat,
+            'check_out_lng' => $lng,
+            'check_out_gps_accuracy_meters' => $accuracy,
+        ];
+
+        if ($record->work_type_snapshot === WorkType::ONSITE->value) {
+            $onsiteCheckout = $this->antiFraudService->evaluateMidShiftGeoCheck(
+                $record,
+                $policy,
+                $ip,
+                $lat,
+                $lng,
+                $accuracy,
+                $now,
+                'تسجيل الانصراف',
+                true
+            );
+
+            $checkoutGeoAttributes['check_out_distance_meters'] = $onsiteCheckout['distance_meters'] ?? null;
+            $checkoutGeoAttributes['check_out_location_id'] = $onsiteCheckout['location_id'] ?? null;
+
+            if ($policy->enforce_onsite_location_on_checkout
+                && ($onsiteCheckout['ip_configured'] || $onsiteCheckout['gps_configured'])
+                && !$onsiteCheckout['passed']
+            ) {
+                throw ValidationException::withMessages([
+                    'location' => [$onsiteCheckout['failure_reason'] ?? 'يجب التواجد داخل مقر الشركة أو شبكتها لإتمام تسجيل الانصراف.'],
+                ]);
+            }
+        }
+
+        return DB::transaction(function () use ($record, $ip, $now, $checkOutDevice, $checkoutGeoAttributes) {
             return $this->finalizeCheckout(
                 $record,
                 $now,
-                $payload['ip'] ?? $record->check_out_ip
+                $ip,
+                true,
+                $checkOutDevice?->id,
+                $checkoutGeoAttributes
             );
         });
     }
@@ -471,7 +583,9 @@ class AttendanceClockService
         AttendanceRecord $record,
         Carbon $checkOutAt,
         ?string $ip = null,
-        bool $updateHeartbeat = true
+        bool $updateHeartbeat = true,
+        ?int $checkOutDeviceId = null,
+        array $extraAttributes = []
     ): AttendanceRecord {
         $openBreaks = $record->breaks()->whereNull('ended_at')->get();
         foreach ($openBreaks as $openBreak) {
@@ -493,12 +607,20 @@ class AttendanceClockService
             : 0;
         $workedMinutes = max(0, $grossMinutes - $totalBreakMinutes);
 
-        $attributes = [
+        $policy = AttendancePolicy::current();
+        $this->enforceBreakAllowance($record, $totalBreakMinutes, $policy);
+
+        [$earlyLeaveMinutes, $overtimeMinutes] = $this->computeDepartureMetrics($record, $checkOutAt, $policy);
+
+        $attributes = array_merge($extraAttributes, [
             'check_out_at' => $checkOutAt,
             'check_out_ip' => $ip ?? $record->check_out_ip,
+            'check_out_device_id' => $checkOutDeviceId ?? $record->check_out_device_id,
             'break_minutes' => $totalBreakMinutes,
             'worked_minutes' => $workedMinutes,
-        ];
+            'early_leave_minutes' => $earlyLeaveMinutes,
+            'overtime_minutes' => $overtimeMinutes,
+        ]);
         if ($updateHeartbeat) {
             $attributes['last_heartbeat_at'] = $checkOutAt;
             $attributes['last_verified_work_at'] = $checkOutAt;
@@ -507,7 +629,7 @@ class AttendanceClockService
         $record->forceFill($attributes)->save();
         $this->antiFraudService->recalculateVerificationScore($record);
 
-        return $record->fresh(['device', 'breaks', 'presenceChecks', 'fraudFlags']);
+        return $record->fresh(['device', 'checkOutDevice', 'checkInLocation:id,name', 'checkOutLocation:id,name', 'breaks', 'presenceChecks', 'fraudFlags']);
     }
 
     /**
@@ -522,40 +644,105 @@ class AttendanceClockService
         AttendanceRecord $record,
         Carbon $requestedCheckOutAt,
         string $reason,
-        ?Carbon $at = null
+        ?Carbon $at = null,
+        array $deviceContext = []
     ): array {
-        $now = $at ? $at->copy() : now();
-        $policy = AttendancePolicy::current();
-        $allowance = max(0, (int) ($policy->monthly_forgot_checkout_allowance ?? 2));
-        $workMonthRef = $record->work_date ? Carbon::parse($record->work_date) : $now;
-        $usedAllowance = $this->getMonthlyAllowanceUsage($user->id, $workMonthRef, $record->id);
-
-        $expectedEnd = $this->evidenceService->computeExpectedShiftEndAt($record);
-        $lastVerified = $this->evidenceService->resolveLastVerifiedWorkAt($record, $now);
-
-        $maxAutoAllowedOut = $expectedEnd ? $expectedEnd->copy()->addMinutes(30) : null;
-        if ($lastVerified && (!$maxAutoAllowedOut || $lastVerified->gt($maxAutoAllowedOut))) {
-            $maxAutoAllowedOut = $lastVerified->copy()->addMinutes(15);
+        if ((int) $record->user_id !== (int) $user->id) {
+            throw ValidationException::withMessages([
+                'record' => ['غير مصرح لك بتقديم طلب تسوية لسجل موظف آخر.'],
+            ]);
         }
 
-        $withinReasonableTime = $maxAutoAllowedOut === null || $requestedCheckOutAt->lte($maxAutoAllowedOut);
-        $canAutoApprove = $allowance > 0 && $usedAllowance < $allowance && $withinReasonableTime;
+        $now = $at ? $at->copy() : now();
+        AttendanceMonthLock::assertUnlockedForDate($record->work_date ?: $now, $user->id);
+        $policy = AttendancePolicy::current();
 
-        $savedRecord = DB::transaction(function () use (
+        if (($deviceContext['enforce_device'] ?? false) || !empty($deviceContext['device_fingerprint'])) {
+            $this->deviceService->verifyActiveSessionDevice(
+                $user,
+                $record,
+                $policy,
+                $deviceContext['device_fingerprint'] ?? null,
+                $this->antiFraudService,
+                'تقديم طلب تسوية الانصراف',
+                $deviceContext['ip'] ?? null,
+                true
+            );
+        }
+        $allowance = max(0, (int) ($policy->monthly_forgot_checkout_allowance ?? 2));
+        $workMonthRef = $record->work_date ? Carbon::parse($record->work_date) : $now;
+
+        ['record' => $savedRecord, 'auto_approved' => $canAutoApprove] = DB::transaction(function () use (
+            $user,
             $record,
             $requestedCheckOutAt,
             $reason,
             $now,
-            $canAutoApprove,
-            $usedAllowance,
+            $workMonthRef,
             $allowance
         ) {
+            /** @var AttendanceRecord $locked */
+            $locked = AttendanceRecord::query()
+                ->whereKey($record->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if ($locked->check_out_at || in_array($locked->regularization_status, [RegularizationStatus::APPROVED, RegularizationStatus::AUTO_EXCUSED], true)) {
+                throw ValidationException::withMessages([
+                    'record' => ['تمت تسوية أو إغلاق هذا السجل مسبقاً.'],
+                ]);
+            }
+
+            // Serialize same-month regularization requests for this employee to prevent allowance race conditions
+            AttendanceRecord::query()
+                ->where('user_id', $user->id)
+                ->whereBetween('work_date', [
+                    $workMonthRef->copy()->startOfMonth()->toDateString(),
+                    $workMonthRef->copy()->endOfMonth()->toDateString(),
+                ])
+                ->lockForUpdate()
+                ->get(['id']);
+
+            $usedAllowance = $this->getMonthlyAllowanceUsage($user->id, $workMonthRef, $locked->id);
+
+            $expectedEnd = $this->evidenceService->computeExpectedShiftEndAt($locked);
+            $lastVerified = $this->evidenceService->resolveLastVerifiedWorkAt($locked, $now);
+
+            $hasUnresolvedFlags = $locked->fraudFlags()
+                ->where('is_resolved', false)
+                ->where('flag_type', '!=', FraudFlagType::IDLE_TIMEOUT->value)
+                ->exists();
+
+            $maxAutoAllowedOut = $expectedEnd ? $expectedEnd->copy()->addMinutes(15) : null;
+            if ($lastVerified && (!$maxAutoAllowedOut || $lastVerified->gt($expectedEnd ?? $lastVerified))) {
+                $maxAutoAllowedOut = $lastVerified->copy()->addMinutes(15);
+            }
+
+            $withinReasonableTime = $maxAutoAllowedOut === null || $requestedCheckOutAt->lte($maxAutoAllowedOut);
+
+            // Prevent claiming end-of-shift checkout when verified work/session dropped off early
+            $withinVerifiedEvidence = true;
+            if ($lastVerified) {
+                $heartbeatCutoff = $locked->last_heartbeat_at;
+                if ($requestedCheckOutAt->gt($lastVerified->copy()->addMinutes(15))) {
+                    if (!$heartbeatCutoff || $heartbeatCutoff->lt($requestedCheckOutAt->copy()->subMinutes(30))) {
+                        $withinVerifiedEvidence = false;
+                    }
+                }
+            }
+
+            $canAutoApprove = !$hasUnresolvedFlags
+                && $allowance > 0
+                && $usedAllowance < $allowance
+                && $withinReasonableTime
+                && $withinVerifiedEvidence;
+
             if ($canAutoApprove) {
-                $targetStatus = (int) $record->late_minutes > 0
+                $targetStatus = (int) $locked->late_minutes > 0
                     ? AttendanceStatus::LATE
                     : AttendanceStatus::PRESENT;
 
-                $finalized = $this->finalizeCheckout($record, $requestedCheckOutAt, null, false);
+                $finalized = $this->finalizeCheckout($locked, $requestedCheckOutAt, null, false);
                 $finalized->forceFill([
                     'status' => $targetStatus,
                     'requested_check_out_at' => $requestedCheckOutAt,
@@ -567,17 +754,23 @@ class AttendanceClockService
                     'resolved_at' => $now,
                 ])->save();
 
-                return $finalized->fresh(['device', 'breaks', 'presenceChecks', 'fraudFlags']);
+                return [
+                    'record' => $finalized->fresh(['device', 'breaks', 'presenceChecks', 'fraudFlags']),
+                    'auto_approved' => true,
+                ];
             }
 
-            $record->forceFill([
+            $locked->forceFill([
                 'requested_check_out_at' => $requestedCheckOutAt,
                 'regularization_reason' => $reason,
                 'regularization_submitted_at' => $now,
                 'regularization_status' => RegularizationStatus::PENDING,
             ])->save();
 
-            return $record->fresh(['device', 'breaks', 'presenceChecks', 'fraudFlags']);
+            return [
+                'record' => $locked->fresh(['device', 'breaks', 'presenceChecks', 'fraudFlags']),
+                'auto_approved' => false,
+            ];
         });
 
         if ($canAutoApprove) {
@@ -774,5 +967,65 @@ class AttendanceClockService
         }
 
         return (int) $shiftStart->diffInMinutes($checkInAt);
+    }
+
+    private function enforceBreakAllowance(AttendanceRecord $record, int $totalBreakMinutes, AttendancePolicy $policy): void
+    {
+        $maxBreak = (int) ($policy->max_break_minutes_per_day ?? 60);
+        if ($maxBreak > 0 && $totalBreakMinutes > $maxBreak) {
+            $this->antiFraudService->recordFlag(
+                $record,
+                FraudFlagType::EXCESSIVE_BREAK_TIME,
+                'medium',
+                "تجاوز إجمالي وقت الاستراحات ({$totalBreakMinutes} دقيقة) الحد اليومي المسموح ({$maxBreak} دقيقة).",
+                [
+                    'total_break_minutes' => $totalBreakMinutes,
+                    'max_break_minutes_per_day' => $maxBreak,
+                ]
+            );
+        }
+    }
+
+    /**
+     * @return array{0: int, 1: int} [early_leave_minutes, overtime_minutes]
+     */
+    private function computeDepartureMetrics(AttendanceRecord $record, Carbon $checkOutAt, AttendancePolicy $policy): array
+    {
+        $user = $record->relationLoaded('user') ? $record->user : $record->user()->first();
+        $workDate = $record->work_date instanceof Carbon
+            ? $record->work_date->toDateString()
+            : ($record->work_date ? Carbon::parse((string) $record->work_date)->toDateString() : $checkOutAt->toDateString());
+
+        $isOffDay = false;
+        if ($user) {
+            $holidays = $this->leaveCalculatorService->resolveHolidaysInRange(
+                Carbon::parse($workDate)->startOfDay(),
+                Carbon::parse($workDate)->startOfDay()
+            );
+            $checkAnchor = $record->check_in_at ? $record->check_in_at->copy() : Carbon::parse($workDate);
+            $isOffDay = isset($holidays[$workDate]) || !$user->isWorkingDay($checkAnchor);
+        }
+
+        $expectedEnd = $this->evidenceService->computeExpectedShiftEndAt($record);
+
+        $earlyLeaveMinutes = 0;
+        if (!$isOffDay && $expectedEnd && $record->check_in_at && $checkOutAt->gte($record->check_in_at)) {
+            $earlyGrace = max(0, (int) ($policy->early_leave_grace_minutes ?? 10));
+            $earlyDeadline = $expectedEnd->copy()->subMinutes($earlyGrace);
+            if ($checkOutAt->lt($earlyDeadline)) {
+                $earlyLeaveMinutes = (int) $checkOutAt->diffInMinutes($expectedEnd);
+            }
+        }
+
+        $overtimeMinutes = 0;
+        if ($expectedEnd && $checkOutAt->gt($expectedEnd)) {
+            $extraMinutes = (int) $expectedEnd->diffInMinutes($checkOutAt);
+            $otThreshold = max(0, (int) ($policy->overtime_threshold_minutes ?? 15));
+            if ($extraMinutes >= $otThreshold) {
+                $overtimeMinutes = $extraMinutes;
+            }
+        }
+
+        return [$earlyLeaveMinutes, $overtimeMinutes];
     }
 }

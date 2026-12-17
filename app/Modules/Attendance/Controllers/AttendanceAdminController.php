@@ -12,17 +12,22 @@ use App\Modules\Attendance\Enums\PresenceCheckStatus;
 use App\Modules\Attendance\Enums\RegularizationStatus;
 use App\Modules\Attendance\Models\AttendanceDevice;
 use App\Modules\Attendance\Models\AttendanceFraudFlag;
+use App\Modules\Attendance\Models\AttendanceLocation;
+use App\Modules\Attendance\Models\AttendanceMonthLock;
 use App\Modules\Attendance\Models\AttendancePolicy;
 use App\Modules\Attendance\Models\AttendanceRecord;
+use App\Modules\Attendance\Requests\AttendanceLocationRequest;
 use App\Modules\Attendance\Requests\ResolveAttendanceRecordRequest;
 use App\Modules\Attendance\Requests\UpdateAttendancePolicyRequest;
 use App\Modules\Attendance\Services\AttendanceAntiFraudService;
 use App\Modules\Attendance\Services\AttendanceCheckoutEvidenceService;
 use App\Modules\Attendance\Services\AttendanceClockService;
 use App\Modules\Attendance\Services\AttendanceDeviceService;
+use App\Modules\Attendance\Services\AttendanceExcelExportService;
 use App\Modules\Attendance\Services\AttendancePolicyService;
 use App\Modules\Attendance\Services\AttendancePresenceService;
 use App\Modules\Attendance\Services\AttendanceReportingService;
+use App\Modules\Attendance\Services\AttendanceTimelineService;
 use App\Modules\Leaves\Enums\LeaveRequestStatus;
 use App\Modules\Leaves\Models\LeaveRequest;
 use App\Modules\Leaves\Services\LeaveCalculatorService;
@@ -33,6 +38,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class AttendanceAdminController extends Controller
 {
@@ -227,6 +233,9 @@ class AttendanceAdminController extends Controller
                     'check_out_at' => $record->check_out_at,
                     'check_in_ip' => $record->check_in_ip,
                     'late_minutes' => $record->late_minutes,
+                    'early_leave_minutes' => $record->early_leave_minutes,
+                    'overtime_minutes' => $record->overtime_minutes,
+                    'overtime_approved' => (bool) $record->overtime_approved,
                     'active_minutes' => $record->active_minutes,
                     'break_minutes' => $record->break_minutes,
                     'idle_minutes' => 0,
@@ -271,6 +280,9 @@ class AttendanceAdminController extends Controller
             ->with([
                 'user:id,name,job_title,work_type',
                 'device:id,device_label,platform,status',
+                'checkOutDevice:id,device_label,platform,status',
+                'checkInLocation:id,name',
+                'checkOutLocation:id,name',
                 'fraudFlags',
                 'resolvedBy:id,name',
             ]);
@@ -483,7 +495,10 @@ class AttendanceAdminController extends Controller
             'resolution_note.max' => 'ملاحظة المراجعة يجب ألا تتجاوز 500 حرف.',
         ]);
 
-        $flag = AttendanceFraudFlag::findOrFail($id);
+        $flag = AttendanceFraudFlag::with('attendanceRecord')->findOrFail($id);
+        if ($flag->attendanceRecord) {
+            AttendanceMonthLock::assertUnlockedForDate($flag->attendanceRecord->work_date ?: now(), $flag->user_id);
+        }
         $resolved = $this->antiFraudService->resolveFlag(
             $flag,
             $request->user(),
@@ -498,6 +513,7 @@ class AttendanceAdminController extends Controller
         $validated = $request->validated();
 
         $record = AttendanceRecord::with(['breaks', 'user'])->findOrFail($id);
+        AttendanceMonthLock::assertUnlockedForDate($record->work_date ?: now(), $record->user_id);
         $resType = (string) $validated['resolution_type'];
 
         $targetStatus = $record->status;
@@ -541,6 +557,16 @@ class AttendanceAdminController extends Controller
             $record->regularization_status = ($targetStatus === AttendanceStatus::ABSENT)
                 ? RegularizationStatus::REJECTED
                 : RegularizationStatus::APPROVED;
+        }
+
+        if (array_key_exists('overtime_approved', $validated) && $validated['overtime_approved'] !== null) {
+            $record->overtime_approved = (bool) $validated['overtime_approved'];
+        }
+        if (array_key_exists('penalty_exempted', $validated) && $validated['penalty_exempted'] !== null) {
+            $record->penalty_exempted = (bool) $validated['penalty_exempted'];
+        }
+        if (array_key_exists('penalty_exemption_reason', $validated)) {
+            $record->penalty_exemption_reason = $validated['penalty_exemption_reason'];
         }
 
         $record->resolution_type = $resType;
@@ -594,17 +620,60 @@ class AttendanceAdminController extends Controller
 
         $check = $this->presenceService->dispatchPresenceCheck($record, AttendancePolicy::current());
 
-        return $this->successResponse(['presence_check' => $check], 'تم إرسال تحقق التواجد المباشر للموظف.', 201);
+        return $this->successResponse(['presence_check' => $check->makeVisible('challenge_code')], 'تم إرسال تحقق التواجد المباشر للموظف.', 201);
     }
 
     public function showPolicy(Request $request): JsonResponse
     {
         $policy = $this->policyService->current()->load('updatedBy:id,name');
+        $locations = AttendanceLocation::query()->orderByDesc('is_active')->orderBy('id')->get();
 
         return $this->successResponse([
             'policy' => $policy,
+            'locations' => $locations,
             'detected_client_ip' => $request->ip(),
         ], 'تم جلب سياسة الحضور بنجاح.');
+    }
+
+    public function listLocations(): JsonResponse
+    {
+        $locations = AttendanceLocation::query()
+            ->with('createdBy:id,name')
+            ->orderByDesc('is_active')
+            ->orderBy('id')
+            ->get();
+
+        return $this->successResponse(['locations' => $locations], 'تم جلب قائمة الفروع والمقرات بنجاح.');
+    }
+
+    public function storeLocation(AttendanceLocationRequest $request): JsonResponse
+    {
+        $validated = $request->validated();
+        $validated['created_by'] = $request->user()->id;
+
+        $location = AttendanceLocation::create($validated);
+
+        return $this->successResponse([
+            'location' => $location->fresh('createdBy:id,name'),
+        ], 'تمت إضافة الفرع / المقر بنجاح.', 201);
+    }
+
+    public function updateLocation(AttendanceLocationRequest $request, int $id): JsonResponse
+    {
+        $location = AttendanceLocation::findOrFail($id);
+        $location->fill($request->validated())->save();
+
+        return $this->successResponse([
+            'location' => $location->fresh('createdBy:id,name'),
+        ], 'تم تحديث بيانات الفرع بنجاح.');
+    }
+
+    public function destroyLocation(int $id): JsonResponse
+    {
+        $location = AttendanceLocation::findOrFail($id);
+        $location->delete();
+
+        return $this->successResponse(null, 'تم حذف الفرع بنجاح.');
     }
 
     public function monthlyReport(Request $request): JsonResponse
@@ -625,6 +694,33 @@ class AttendanceAdminController extends Controller
         return $this->successResponse($summary, 'تم إعداد تقرير الحضور والغياب الشهري بنجاح.');
     }
 
+    public function exportMonthlyExcel(Request $request, AttendanceExcelExportService $excelService): StreamedResponse
+    {
+        $validated = $request->validate([
+            'month' => ['nullable', 'date_format:Y-m'],
+            'department_id' => ['nullable', 'integer'],
+            'user_id' => ['nullable', 'integer'],
+        ]);
+
+        $month = $validated['month'] ?? now()->format('Y-m');
+
+        return $excelService->streamMonthlyReport(
+            $month,
+            isset($validated['department_id']) ? (int) $validated['department_id'] : null,
+            isset($validated['user_id']) ? (int) $validated['user_id'] : null
+        );
+    }
+
+    public function recordTimeline(int $id, AttendanceTimelineService $timelineService): JsonResponse
+    {
+        $record = AttendanceRecord::findOrFail($id);
+
+        return $this->successResponse(
+            $timelineService->buildTimeline($record),
+            'تم جلب التسلسل الزمني للوردية بنجاح.'
+        );
+    }
+
     public function updatePolicy(UpdateAttendancePolicyRequest $request): JsonResponse
     {
         $updated = $this->policyService->update($request->validated(), $request->user());
@@ -633,5 +729,91 @@ class AttendanceAdminController extends Controller
             'policy' => $updated,
             'detected_client_ip' => $request->ip(),
         ], 'تم تحديث سياسة الحضور بنجاح.');
+    }
+
+    public function listMonthLocks(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'month' => ['nullable', 'date_format:Y-m'],
+        ]);
+
+        $locks = AttendanceMonthLock::query()
+            ->with('lockedBy:id,name')
+            ->orderByDesc('month')
+            ->limit(24)
+            ->get();
+
+        $requestedMonth = $validated['month'] ?? now()->format('Y-m');
+        $currentLock = $locks->firstWhere('month', $requestedMonth);
+
+        return $this->successResponse([
+            'locks' => $locks,
+            'current_lock' => $currentLock,
+        ], 'تم جلب حالة إقفال الشهور بنجاح.');
+    }
+
+    public function lockMonth(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'month' => ['required', 'date_format:Y-m'],
+            'notes' => ['nullable', 'string', 'max:500'],
+        ], [
+            'month.required' => 'يرجى تحديد الشهر المطلوب إقفاله.',
+            'month.date_format' => 'صيغة الشهر يجب أن تكون YYYY-MM.',
+        ]);
+
+        $month = $validated['month'];
+        $existing = AttendanceMonthLock::findActiveForMonth($month);
+        if ($existing) {
+            throw ValidationException::withMessages([
+                'month' => ["شهر ({$month}) مقفل بالفعل بتاريخ {$existing->locked_at->format('Y-m-d')}."],
+            ]);
+        }
+
+        $snapshot = $this->reportingService->getMonthlySummary($month);
+
+        $lock = AttendanceMonthLock::updateOrCreate(
+            ['month' => $month],
+            [
+                'locked_by' => $request->user()->id,
+                'locked_at' => now(),
+                'notes' => isset($validated['notes']) ? trim((string) $validated['notes']) : null,
+                'unlock_reason' => null,
+                'summary_snapshot' => $snapshot,
+            ]
+        );
+
+        return $this->successResponse([
+            'month_lock' => $lock->fresh('lockedBy:id,name'),
+        ], "تم إقفال شهر ({$month}) وحفظ لقطة الرواتب بنجاح.", 201);
+    }
+
+    public function unlockMonth(Request $request, string $month): JsonResponse
+    {
+        if (preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', $month) !== 1) {
+            throw ValidationException::withMessages([
+                'month' => ['صيغة الشهر يجب أن تكون YYYY-MM.'],
+            ]);
+        }
+
+        $validated = $request->validate([
+            'unlock_reason' => ['nullable', 'string', 'max:255'],
+        ]);
+
+        $lock = AttendanceMonthLock::findActiveForMonth($month);
+        if (!$lock) {
+            throw ValidationException::withMessages([
+                'month' => ["شهر ({$month}) غير مقفل حالياً."],
+            ]);
+        }
+
+        $lock->forceFill([
+            'locked_at' => null,
+            'unlock_reason' => isset($validated['unlock_reason']) ? trim((string) $validated['unlock_reason']) : null,
+        ])->save();
+
+        return $this->successResponse([
+            'month_lock' => $lock->fresh(),
+        ], "تم فك إقفال شهر ({$month}) بنجاح.");
     }
 }

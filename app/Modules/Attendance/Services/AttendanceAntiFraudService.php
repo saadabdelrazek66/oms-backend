@@ -11,18 +11,22 @@ use App\Modules\Attendance\Models\AttendanceDevice;
 use App\Modules\Attendance\Models\AttendanceFraudFlag;
 use App\Modules\Attendance\Models\AttendancePolicy;
 use App\Modules\Attendance\Models\AttendanceRecord;
+use Carbon\CarbonInterface;
 use Illuminate\Support\Collection;
 
 class AttendanceAntiFraudService
 {
     private const FLAG_PENALTIES = [
         FraudFlagType::SAME_DEVICE_COLLISION->value => 35,
+        FraudFlagType::DEVICE_SWITCH_MID_SHIFT->value => 35,
         FraudFlagType::OUTSIDE_OFFICE_POLICY->value => 30,
+        FraudFlagType::MID_SHIFT_OUTSIDE_OFFICE->value => 30,
         FraudFlagType::IMPOSSIBLE_GPS_JUMP->value => 30,
         FraudFlagType::UNAPPROVED_DEVICE->value => 25,
         FraudFlagType::MISSED_PRESENCE_CHECKS->value => 20,
         FraudFlagType::SHARED_IP_COLLISION->value => 15,
         FraudFlagType::GPS_LOW_ACCURACY->value => 15,
+        FraudFlagType::EXCESSIVE_BREAK_TIME->value => 10,
         FraudFlagType::IDLE_TIMEOUT->value => 0,
     ];
 
@@ -141,10 +145,15 @@ class AttendanceAntiFraudService
             $previousGeoRecord = AttendanceRecord::query()
                 ->where('user_id', $record->user_id)
                 ->where('id', '!=', $record->id)
-                ->whereNotNull('check_in_lat')
-                ->whereNotNull('check_in_lng')
                 ->whereNotNull('check_in_at')
-                ->orderByDesc('check_in_at')
+                ->where(function ($q) {
+                    $q->where(function ($sub) {
+                        $sub->whereNotNull('check_out_lat')->whereNotNull('check_out_lng')->whereNotNull('check_out_at');
+                    })->orWhere(function ($sub) {
+                        $sub->whereNotNull('check_in_lat')->whereNotNull('check_in_lng');
+                    });
+                })
+                ->orderByRaw('COALESCE(check_out_at, check_in_at) DESC')
                 ->first();
 
             $jump = $this->geoIpService->detectImpossibleGpsJump(
@@ -204,6 +213,79 @@ class AttendanceAntiFraudService
         }
 
         return $flags;
+    }
+
+    /**
+     * Evaluate mid-shift Geo/IP compliance (check-out & active heartbeats) and intra-shift GPS jumps.
+     *
+     * @return array<string, mixed>
+     */
+    public function evaluateMidShiftGeoCheck(
+        AttendanceRecord $record,
+        AttendancePolicy $policy,
+        ?string $ip,
+        ?float $lat,
+        ?float $lng,
+        ?int $accuracyMeters,
+        CarbonInterface $at,
+        string $actionLabel = 'أثناء الشيفت',
+        bool $flagOutsideOffice = true
+    ): array {
+        if ($lat !== null && $lng !== null && $record->check_in_lat !== null && $record->check_in_lng !== null && $record->check_in_at) {
+            $jump = $this->geoIpService->detectImpossibleGpsJumpFromPoint(
+                (float) $record->check_in_lat,
+                (float) $record->check_in_lng,
+                $record->check_in_at,
+                $lat,
+                $lng,
+                $at
+            );
+
+            if ($jump !== null) {
+                $this->recordFlag(
+                    $record,
+                    FraudFlagType::IMPOSSIBLE_GPS_JUMP,
+                    'high',
+                    "تم رصد قفزة جغرافية غير منطقية أثناء الشيفت عند ({$actionLabel}) بسرعة تقديرية {$jump['implied_speed_kmh']} كم/س.",
+                    array_merge($jump, ['action' => $actionLabel])
+                );
+            }
+        }
+
+        $onsite = $this->geoIpService->verifyOnsite($policy, $ip, $lat, $lng, $accuracyMeters);
+
+        if ($onsite['gps_accuracy_suspicious']) {
+            $this->recordFlag(
+                $record,
+                FraudFlagType::GPS_LOW_ACCURACY,
+                'low',
+                "دقة GPS المبلغ عنها عند ({$actionLabel}) ({$accuracyMeters} متر) تتجاوز الحد المعتمد ({$policy->max_gps_accuracy_meters} متر).",
+                [
+                    'action' => $actionLabel,
+                    'reported_accuracy_meters' => $accuracyMeters,
+                    'max_allowed_meters' => $policy->max_gps_accuracy_meters,
+                ]
+            );
+        }
+
+        if ($flagOutsideOffice && ($onsite['ip_configured'] || $onsite['gps_configured']) && !$onsite['passed']) {
+            $this->recordFlag(
+                $record,
+                FraudFlagType::MID_SHIFT_OUTSIDE_OFFICE,
+                'high',
+                "خروج عن نطاق المقر أو الشبكة عند ({$actionLabel}): " . ($onsite['failure_reason'] ?? 'خارج النطاق المعتمد.'),
+                [
+                    'action' => $actionLabel,
+                    'client_ip' => $ip,
+                    'lat' => $lat,
+                    'lng' => $lng,
+                    'distance_meters' => $onsite['distance_meters'],
+                    'mode' => $onsite['mode'],
+                ]
+            );
+        }
+
+        return $onsite;
     }
 
     /**

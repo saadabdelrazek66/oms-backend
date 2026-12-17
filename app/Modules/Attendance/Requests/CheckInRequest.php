@@ -18,7 +18,16 @@ class CheckInRequest extends FormRequest
     {
         $updates = [];
 
-        foreach (['device_fingerprint', 'device_label', 'platform', 'webauthn_credential_id'] as $field) {
+        foreach ([
+            'device_fingerprint',
+            'device_label',
+            'platform',
+            'webauthn_credential_id',
+            'webauthn_challenge_id',
+            'webauthn_client_data_json',
+            'webauthn_authenticator_data',
+            'webauthn_signature',
+        ] as $field) {
             if ($this->has($field) && is_string($this->input($field))) {
                 $updates[$field] = trim($this->input($field));
             }
@@ -44,6 +53,10 @@ class CheckInRequest extends FormRequest
             'gps_accuracy_meters' => ['nullable', 'integer', 'min:0', 'max:100000'],
             'webauthn_verified' => ['nullable', 'boolean'],
             'webauthn_credential_id' => ['nullable', 'string', 'min:6', 'max:255'],
+            'webauthn_challenge_id' => ['nullable', 'string', 'min:10', 'max:120'],
+            'webauthn_client_data_json' => ['nullable', 'string', 'min:12', 'max:8192'],
+            'webauthn_authenticator_data' => ['nullable', 'string', 'min:16', 'max:4096'],
+            'webauthn_signature' => ['nullable', 'string', 'min:16', 'max:4096'],
         ];
     }
 
@@ -58,8 +71,18 @@ class CheckInRequest extends FormRequest
                 }
             }
 
-            if ($this->boolean('webauthn_verified') && !$this->filled('webauthn_credential_id')) {
-                $v->errors()->add('webauthn_credential_id', 'معرّف مفتاح الأمان (WebAuthn) مطلوب عند تفعيل التحقق البيومتري.');
+            if ($this->boolean('webauthn_verified') || $this->filled('webauthn_signature')) {
+                foreach ([
+                    'webauthn_credential_id' => 'معرّف مفتاح الأمان (WebAuthn) مطلوب عند تفعيل التحقق البيومتري.',
+                    'webauthn_challenge_id' => 'معرّف التحدي الأمني (challenge) الصادر من الخادم مطلوب للتحقق من البصمة.',
+                    'webauthn_client_data_json' => 'بيانات المتصفح المشفرة (clientDataJSON) مطلوبة للتحقق من البصمة.',
+                    'webauthn_authenticator_data' => 'بيانات المصادق (authenticatorData) مطلوبة للتحقق من البصمة.',
+                    'webauthn_signature' => 'التوقيع المشفر (signature) مطلوب للتحقق من البصمة.',
+                ] as $field => $message) {
+                    if (!$this->filled($field)) {
+                        $v->errors()->add($field, $message);
+                    }
+                }
             }
         });
     }

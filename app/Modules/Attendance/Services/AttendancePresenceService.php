@@ -4,19 +4,25 @@ namespace App\Modules\Attendance\Services;
 
 use App\Enums\WorkType;
 use App\Models\User;
+use App\Modules\Attendance\Enums\AttendanceStatus;
 use App\Modules\Attendance\Enums\FraudFlagType;
 use App\Modules\Attendance\Enums\PresenceCheckStatus;
 use App\Modules\Attendance\Models\AttendancePolicy;
 use App\Modules\Attendance\Models\AttendancePresenceCheck;
 use App\Modules\Attendance\Models\AttendanceRecord;
+use App\Modules\Notifications\Notifications\SystemNotification;
 use Carbon\Carbon;
-use Illuminate\Support\Str;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
 
 class AttendancePresenceService
 {
     public function __construct(
-        protected AttendanceAntiFraudService $antiFraudService
+        protected AttendanceAntiFraudService $antiFraudService,
+        protected AttendanceDeviceService $deviceService,
+        protected WebAuthnVerificationService $webAuthnService
     ) {}
 
     /**
@@ -62,59 +68,214 @@ class AttendancePresenceService
         }
 
         $policy = AttendancePolicy::current();
-        $onBreak = $record->breaks()->whereNull('ended_at')->exists();
-        $eventType = (string) ($payload['event_type'] ?? 'interval');
 
-        if ($eventType === 'pagehide') {
-            $record->forceFill(['last_heartbeat_at' => $now])->save();
+        $result = DB::transaction(function () use ($record, $user, $policy, $payload, $now) {
+            /** @var AttendanceRecord $locked */
+            $locked = AttendanceRecord::query()
+                ->whereKey($record->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $onBreak = $locked->breaks()->whereNull('ended_at')->exists();
+            $eventType = (string) ($payload['event_type'] ?? 'interval');
+
+            if ($eventType === 'pagehide') {
+                if (!empty($payload['device_fingerprint'])) {
+                    try {
+                        $this->deviceService->verifyActiveSessionDevice(
+                            $user,
+                            $locked,
+                            $policy,
+                            $payload['device_fingerprint'],
+                            $this->antiFraudService,
+                            'إغلاق نافذة المتصفح',
+                            $payload['ip'] ?? null,
+                            false
+                        );
+                    } catch (ValidationException) {
+                        // Unload beacon must stay non-blocking while recording audit flags
+                    }
+                }
+
+                $locked->forceFill(['last_heartbeat_at' => $now])->save();
+
+                return [
+                    'record' => $locked->fresh(['fraudFlags']),
+                    'on_break' => $onBreak,
+                    'expired_checks' => 0,
+                    'active_pending_check' => null,
+                ];
+            }
+
+            if (($payload['enforce_device'] ?? false) || !empty($payload['device_fingerprint'])) {
+                $this->deviceService->verifyActiveSessionDevice(
+                    $user,
+                    $locked,
+                    $policy,
+                    $payload['device_fingerprint'] ?? null,
+                    $this->antiFraudService,
+                    'نبضة النشاط',
+                    $payload['ip'] ?? null,
+                    false
+                );
+            }
+
+            if ($locked->work_type_snapshot === WorkType::ONSITE->value) {
+                $lat = isset($payload['lat']) && $payload['lat'] !== '' ? (float) $payload['lat'] : null;
+                $lng = isset($payload['lng']) && $payload['lng'] !== '' ? (float) $payload['lng'] : null;
+                $accuracy = isset($payload['gps_accuracy_meters']) && $payload['gps_accuracy_meters'] !== ''
+                    ? (int) $payload['gps_accuracy_meters']
+                    : null;
+                $hbIp = $payload['ip'] ?? null;
+                $hasGps = $lat !== null && $lng !== null;
+
+                if ($hasGps || $hbIp !== null) {
+                    $onsiteCheck = $this->antiFraudService->evaluateMidShiftGeoCheck(
+                        $locked,
+                        $policy,
+                        $hbIp,
+                        $lat,
+                        $lng,
+                        $accuracy,
+                        $now,
+                        'نبضة النشاط',
+                        false
+                    );
+
+                    $shouldFlagOutside = false;
+                    if ($hasGps && ($onsiteCheck['gps_configured'] || $onsiteCheck['ip_configured']) && !$onsiteCheck['passed']) {
+                        $shouldFlagOutside = true;
+                    } elseif (!$hasGps && $hbIp !== null && $onsiteCheck['ip_configured'] && !$onsiteCheck['ip_matched']) {
+                        $shouldFlagOutside = true;
+                    }
+
+                    if ($shouldFlagOutside) {
+                        $this->antiFraudService->recordFlag(
+                            $locked,
+                            FraudFlagType::MID_SHIFT_OUTSIDE_OFFICE,
+                            'high',
+                            'تم رصد خروج الموظف عن شبكة المقر أو نطاقه الجغرافي أثناء نبضة النشاط.',
+                            [
+                                'action' => 'نبضة النشاط',
+                                'client_ip' => $hbIp,
+                                'lat' => $lat,
+                                'lng' => $lng,
+                                'distance_meters' => $onsiteCheck['distance_meters'],
+                            ]
+                        );
+                    }
+                }
+            }
+
+            // Guard against sub-15-second replay bursts and clamp max single-gap credit to 30m
+            $secondsSinceLast = $locked->last_heartbeat_at
+                ? max(0, (int) $locked->last_heartbeat_at->diffInSeconds($now))
+                : 9999;
+
+            $deltaMinutes = 0;
+            if ($locked->last_heartbeat_at && $secondsSinceLast >= 15) {
+                $deltaMinutes = min(30, max(0, (int) $locked->last_heartbeat_at->diffInMinutes($now)));
+            }
+
+            $isActive = (bool) ($payload['is_active'] ?? true);
+
+            if ($onBreak) {
+                $locked->forceFill(['last_heartbeat_at' => $now])->save();
+            } else {
+                // Connected session time is credited without penalizing off-browser apps (Photoshop/Premiere),
+                // while last_verified_work_at and last_activity_at only advance on active human signals.
+                $updates = [
+                    'active_minutes' => (int) $locked->active_minutes + $deltaMinutes,
+                    'last_heartbeat_at' => $now,
+                ];
+                if ($isActive) {
+                    $updates['last_activity_at'] = $now;
+                    $updates['last_verified_work_at'] = $now;
+                }
+                $locked->forceFill($updates)->save();
+            }
+
+            $expiredCount = $this->expireOverdueChecksForRecord($locked, $now);
+
+            $activePendingCheck = $locked->presenceChecks()
+                ->where('status', PresenceCheckStatus::PENDING->value)
+                ->where('expires_at', '>=', $now)
+                ->latest('dispatched_at')
+                ->first();
 
             return [
-                'record' => $record->fresh(['fraudFlags']),
+                'record' => $locked,
                 'on_break' => $onBreak,
-                'expired_checks' => 0,
-                'active_pending_check' => null,
+                'expired_checks' => $expiredCount,
+                'active_pending_check' => $activePendingCheck,
+                'is_interval' => true,
             ];
+        });
+
+        if (empty($result['is_interval'])) {
+            return $result;
         }
 
-        $deltaMinutes = $record->last_heartbeat_at
-            ? min(120, max(0, (int) $record->last_heartbeat_at->diffInMinutes($now)))
-            : 0;
+        $activePendingCheck = $result['active_pending_check'];
+        /** @var AttendanceRecord $lockedRecord */
+        $lockedRecord = $result['record'];
 
-        if ($onBreak) {
-            $record->forceFill(['last_heartbeat_at' => $now])->save();
-        } else {
-            // Every active session heartbeat counts as connected attendance time, even when
-            // the employee is working in external apps (e.g. design/editing tools) away from OMS.
-            $record->forceFill([
-                'active_minutes' => (int) $record->active_minutes + $deltaMinutes,
-                'last_activity_at' => $now,
-                'last_verified_work_at' => $now,
-                'last_heartbeat_at' => $now,
-            ])->save();
-        }
-
-        $expiredCount = $this->expireOverdueChecksForRecord($record, $now);
-
-        $activePendingCheck = $record->presenceChecks()
-            ->where('status', PresenceCheckStatus::PENDING->value)
-            ->where('expires_at', '>=', $now)
-            ->latest('dispatched_at')
-            ->first();
-
-        if (!$activePendingCheck && $this->shouldDispatchRandomCheck($record, $policy, $now, $onBreak)) {
-            $activePendingCheck = $this->dispatchPresenceCheck($record, $policy, $now);
+        if (!$activePendingCheck && $this->shouldDispatchRandomCheck($lockedRecord, $policy, $now, $result['on_break'])) {
+            $activePendingCheck = $this->dispatchPresenceCheck($lockedRecord, $policy, $now);
         }
 
         return [
-            'record' => $record->fresh(['fraudFlags']),
-            'on_break' => $onBreak,
-            'expired_checks' => $expiredCount,
+            'record' => $lockedRecord->fresh(['fraudFlags']),
+            'on_break' => $result['on_break'],
+            'expired_checks' => $result['expired_checks'],
             'active_pending_check' => $activePendingCheck,
         ];
     }
 
     /**
-     * Issue a timed presence-verification challenge for an active shift record.
+     * Server-driven cron sweep: expire overdue checks on open shifts and randomly
+     * dispatch live presence pings + WebSocket push notifications for open remote shifts.
+     *
+     * @return array{expired_checks: int, dispatched_checks: int}
+     */
+    public function dispatchDueRemotePresenceChecks(?Carbon $at = null): array
+    {
+        $now = $at ? $at->copy() : now();
+        $policy = AttendancePolicy::current();
+
+        $openRecords = AttendanceRecord::query()
+            ->whereNotNull('check_in_at')
+            ->whereNull('check_out_at')
+            ->where('status', '!=', AttendanceStatus::INCOMPLETE->value)
+            ->with(['user', 'breaks'])
+            ->get();
+
+        $expiredTotal = 0;
+        $dispatchedTotal = 0;
+
+        foreach ($openRecords as $record) {
+            $expiredTotal += $this->expireOverdueChecksForRecord($record, $now);
+
+            $onBreak = $record->breaks->contains(fn ($b) => $b->ended_at === null);
+            $hasPending = $record->presenceChecks()
+                ->where('status', PresenceCheckStatus::PENDING->value)
+                ->where('expires_at', '>=', $now)
+                ->exists();
+
+            if (!$hasPending && $this->shouldDispatchRandomCheck($record, $policy, $now, $onBreak)) {
+                $this->dispatchPresenceCheck($record, $policy, $now);
+                $dispatchedTotal++;
+            }
+        }
+
+        return [
+            'expired_checks' => $expiredTotal,
+            'dispatched_checks' => $dispatchedTotal,
+        ];
+    }
+
+    /**
+     * Issue a timed presence-verification challenge for an active shift record and push real-time alert.
      */
     public function dispatchPresenceCheck(
         AttendanceRecord $record,
@@ -124,14 +285,42 @@ class AttendancePresenceService
         $now = $at ? $at->copy() : now();
         $timeoutMinutes = max(2, (int) $policy->presence_check_timeout_minutes);
 
-        return AttendancePresenceCheck::create([
-            'attendance_record_id' => $record->id,
-            'user_id' => $record->user_id,
-            'challenge_code' => strtoupper(Str::random(6)),
-            'dispatched_at' => $now,
-            'expires_at' => $now->copy()->addMinutes($timeoutMinutes),
-            'status' => PresenceCheckStatus::PENDING,
-        ]);
+        $check = Cache::lock("att_presence_dispatch:{$record->id}", 10)->block(3, function () use ($record, $now, $timeoutMinutes) {
+            return AttendancePresenceCheck::create([
+                'attendance_record_id' => $record->id,
+                'user_id' => $record->user_id,
+                'challenge_code' => $this->generateChallengeCode(6),
+                'dispatched_at' => $now,
+                'expires_at' => $now->copy()->addMinutes($timeoutMinutes),
+                'status' => PresenceCheckStatus::PENDING,
+                'failed_attempts' => 0,
+            ]);
+        });
+
+        try {
+            $recipient = $record->relationLoaded('user') ? $record->user : $record->user()->first();
+            if ($recipient) {
+                $recipient->notify(new SystemNotification([
+                    'type' => 'attendance_presence_check',
+                    'title' => '🔔 تحقق تواجد عشوائي مباشر',
+                    'body' => "يرجى فتح نافذة التحقق وتأكيد تواجدك خلال {$timeoutMinutes} دقائق.",
+                    'url' => '/attendance',
+                    'icon' => 'shield-check',
+                    'store_in_bell' => true,
+                    'browser_push' => true,
+                    'urgency' => 'critical',
+                    'presence_check_id' => $check->id,
+                    'expires_at' => $check->expires_at->toIso8601String(),
+                ]));
+            }
+        } catch (\Throwable $e) {
+            Log::warning('Presence check notification broadcast failed', [
+                'check_id' => $check->id,
+                'error' => $e->getMessage(),
+            ]);
+        }
+
+        return $check;
     }
 
     /**
@@ -170,39 +359,124 @@ class AttendancePresenceService
             ]);
         }
 
-        if (!empty($payload['challenge_code'])) {
-            $submittedCode = strtoupper(trim((string) $payload['challenge_code']));
-            if ($submittedCode !== strtoupper((string) $check->challenge_code)) {
+        $submittedCode = isset($payload['challenge_code']) ? strtoupper(trim((string) $payload['challenge_code'])) : '';
+        if ($submittedCode === '' || $submittedCode !== strtoupper((string) $check->challenge_code)) {
+            $attempts = (int) $check->failed_attempts + 1;
+            $maxAttempts = AttendancePresenceCheck::MAX_FAILED_ATTEMPTS;
+
+            if ($attempts >= $maxAttempts) {
+                $check->forceFill([
+                    'failed_attempts' => $attempts,
+                    'status' => PresenceCheckStatus::MISSED,
+                ])->save();
+
+                if ($check->attendanceRecord) {
+                    $this->recordMissedChecksFlag($check->attendanceRecord);
+                }
+
                 throw ValidationException::withMessages([
-                    'challenge_code' => ['رمز التحقق المدخل غير مطابق.'],
+                    'challenge_code' => ['تم استنفاد جميع المحاولات المسموحة للتحقق وتم تسجيل التنبيه كفائت.'],
                 ]);
             }
+
+            $check->forceFill(['failed_attempts' => $attempts])->save();
+            $remaining = $maxAttempts - $attempts;
+
+            throw ValidationException::withMessages([
+                'challenge_code' => ["رمز التحقق المدخل غير مطابق. المحاولات المتبقية: {$remaining}."],
+            ]);
         }
 
         $policy = AttendancePolicy::current();
-        $webauthnVerified = (bool) ($payload['webauthn_verified'] ?? false);
         $record = $check->attendanceRecord;
 
-        if ($record && $record->work_type_snapshot === WorkType::REMOTE->value && $policy->require_webauthn_for_remote && !$webauthnVerified) {
+        $sessionDevice = null;
+        if ($record && (($payload['enforce_device'] ?? false) || !empty($payload['device_fingerprint']))) {
+            $sessionDevice = $this->deviceService->verifyActiveSessionDevice(
+                $user,
+                $record,
+                $policy,
+                $payload['device_fingerprint'] ?? null,
+                $this->antiFraudService,
+                'تأكيد التواجد',
+                $payload['ip'] ?? null,
+                true
+            );
+        }
+
+        $requestedWebAuthn = (bool) ($payload['webauthn_verified'] ?? false);
+        $hasAssertion = !empty($payload['webauthn_signature'])
+            || !empty($payload['webauthn_challenge_id'])
+            || !empty($payload['webauthn_client_data_json'])
+            || !empty($payload['webauthn_authenticator_data']);
+
+        $requiresWebAuthn = $record && $record->work_type_snapshot === WorkType::REMOTE->value && $policy->require_webauthn_for_remote;
+        if ($requiresWebAuthn && !$requestedWebAuthn && !$hasAssertion) {
             throw ValidationException::withMessages([
                 'webauthn_verified' => ['يتطلب تأكيد التواجد التحقق البيومتري / مفتاح الأمان (WebAuthn).'],
             ]);
         }
 
-        $check->forceFill([
-            'status' => PresenceCheckStatus::CONFIRMED,
-            'responded_at' => $now,
-            'webauthn_verified' => $webauthnVerified,
-            'response_ip' => $payload['ip'] ?? null,
-        ])->save();
+        $webauthnVerified = false;
+        if ($requiresWebAuthn || $requestedWebAuthn || $hasAssertion) {
+            $deviceForWebAuthn = $sessionDevice ?? $record?->device;
+            if (!$deviceForWebAuthn) {
+                throw ValidationException::withMessages([
+                    'webauthn_credential_id' => ['تعذر تحديد الجهاز المربوط للتحقق من مفتاح الأمان.'],
+                ]);
+            }
 
-        if ($record) {
-            $record->forceFill([
-                'last_verified_work_at' => $now,
-            ])->save();
+            $this->webAuthnService->verifyAssertion($deviceForWebAuthn, $user, [
+                'challenge_id' => $payload['webauthn_challenge_id'] ?? null,
+                'credential_id' => $payload['webauthn_credential_id'] ?? null,
+                'client_data_json' => $payload['webauthn_client_data_json'] ?? null,
+                'authenticator_data' => $payload['webauthn_authenticator_data'] ?? null,
+                'signature' => $payload['webauthn_signature'] ?? null,
+            ]);
+            $webauthnVerified = true;
         }
 
-        return $check->fresh();
+        return DB::transaction(function () use ($check, $record, $now, $webauthnVerified, $payload) {
+            /** @var AttendancePresenceCheck $lockedCheck */
+            $lockedCheck = AttendancePresenceCheck::query()
+                ->whereKey($check->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if ($lockedCheck->status !== PresenceCheckStatus::PENDING) {
+                throw ValidationException::withMessages([
+                    'presence_check' => ['تم التعامل مع طلب التحقق هذا مسبقاً.'],
+                ]);
+            }
+
+            $lockedCheck->forceFill([
+                'status' => PresenceCheckStatus::CONFIRMED,
+                'responded_at' => $now,
+                'webauthn_verified' => $webauthnVerified,
+                'response_ip' => $payload['ip'] ?? null,
+            ])->save();
+
+            if ($record) {
+                $record->forceFill([
+                    'last_verified_work_at' => $now,
+                ])->save();
+            }
+
+            return $lockedCheck->fresh();
+        });
+    }
+
+    private function generateChallengeCode(int $length = 6): string
+    {
+        $alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+        $maxIndex = strlen($alphabet) - 1;
+        $code = '';
+
+        for ($i = 0; $i < $length; $i++) {
+            $code .= $alphabet[random_int(0, $maxIndex)];
+        }
+
+        return $code;
     }
 
     /**

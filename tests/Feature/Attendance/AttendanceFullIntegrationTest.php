@@ -19,6 +19,7 @@ use App\Modules\Attendance\Models\AttendanceRecord;
 use App\Modules\Attendance\Services\AttendanceClockService;
 use App\Modules\Attendance\Services\AttendanceMaintenanceService;
 use App\Modules\Attendance\Services\AttendancePresenceService;
+use App\Modules\Attendance\Services\WebAuthnVerificationService;
 use App\Modules\Finance\Services\SalaryProcessingService;
 use App\Modules\Leaves\Database\Seeders\LeavePermissionSeeder;
 use App\Modules\Leaves\Database\Seeders\LeaveTypeSeeder;
@@ -185,9 +186,20 @@ class AttendanceFullIntegrationTest extends TestCase
                 'gps_accuracy_meters' => 20,
             ])->assertStatus(422);
 
-        $this->postJson('/api/attendance/breaks/start', ['notes' => 'استراحة غداء'])->assertStatus(201);
-        $this->postJson('/api/attendance/breaks/end')->assertOk();
-        $this->postJson('/api/attendance/check-out')->assertOk();
+        $this->withHeader('X-Device-Fingerprint', 'e2e-onsite-fp-001')
+            ->postJson('/api/attendance/breaks/start', ['notes' => 'استراحة غداء'])
+            ->assertStatus(201);
+        $this->withHeader('X-Device-Fingerprint', 'e2e-onsite-fp-001')
+            ->postJson('/api/attendance/breaks/end')
+            ->assertOk();
+        $this->withServerVariables(['REMOTE_ADDR' => '192.168.50.15'])
+            ->withHeader('X-Device-Fingerprint', 'e2e-onsite-fp-001')
+            ->postJson('/api/attendance/check-out', [
+                'lat' => 30.044500,
+                'lng' => 31.235800,
+                'gps_accuracy_meters' => 20,
+            ])
+            ->assertOk();
 
         // ============================================================
         // 3. REMOTE + WEBAUTHN + DEVICE BINDING + ANTI-FRAUD + PRESENCE
@@ -200,15 +212,15 @@ class AttendanceFullIntegrationTest extends TestCase
                 'device_fingerprint' => 'e2e-remote-fp-001',
             ])->assertStatus(422)->assertJsonValidationErrors(['webauthn_verified']);
 
-        // Valid remote check-in with WebAuthn + Shared Device collision with onsiteEmp?
-        // First do valid check-in on remoteEmp's own device
+        // Bind real ECDSA keypair on approved devices for remoteEmp and peerRemote
+        $remoteEc = $this->createEcDeviceAndBind($remoteEmp, 'e2e-remote-fp-001', 'cred-remote-e2e-01', 'Edge Remote Laptop');
+        $remoteAssertion1 = $this->issueSignedAssertionViaApi('e2e-remote-fp-001', 'cred-remote-e2e-01', $remoteEc['key'], 1);
+
         $remoteIn = $this->withServerVariables(['REMOTE_ADDR' => '156.200.50.10'])
-            ->postJson('/api/attendance/check-in', [
+            ->postJson('/api/attendance/check-in', array_merge([
                 'device_fingerprint' => 'e2e-remote-fp-001',
                 'device_label' => 'Edge Remote Laptop',
-                'webauthn_verified' => true,
-                'webauthn_credential_id' => 'cred-remote-e2e-01',
-            ])->assertStatus(201);
+            ], $remoteAssertion1))->assertStatus(201);
 
         $remoteRecId = (int) $remoteIn->json('data.record.id');
         $remoteDevId = (int) $remoteIn->json('data.device.id');
@@ -217,12 +229,13 @@ class AttendanceFullIntegrationTest extends TestCase
         $peerRemote = User::factory()->create(['role' => Role::EMPLOYEE, 'work_type' => WorkType::REMOTE]);
         $this->grantPermissions($peerRemote, ['attendance.clock']);
         Sanctum::actingAs($peerRemote);
+        $peerEc = $this->createEcDeviceAndBind($peerRemote, 'e2e-remote-fp-001', 'cred-peer-e2e-02', 'Peer Remote Device');
+        $peerAssertion = $this->issueSignedAssertionViaApi('e2e-remote-fp-001', 'cred-peer-e2e-02', $peerEc['key'], 1);
+
         $peerIn = $this->withServerVariables(['REMOTE_ADDR' => '156.200.50.10'])
-            ->postJson('/api/attendance/check-in', [
+            ->postJson('/api/attendance/check-in', array_merge([
                 'device_fingerprint' => 'e2e-remote-fp-001',
-                'webauthn_verified' => true,
-                'webauthn_credential_id' => 'cred-peer-e2e-02',
-            ])->assertStatus(201);
+            ], $peerAssertion))->assertStatus(201);
 
         $peerFlags = collect($peerIn->json('data.flags'))->pluck('flag_type')->all();
         $this->assertContains(FraudFlagType::SAME_DEVICE_COLLISION->value, $peerFlags);
@@ -236,16 +249,23 @@ class AttendanceFullIntegrationTest extends TestCase
         $checkId = (int) $dispatchRes->json('data.presence_check.id');
         $challengeCode = $dispatchRes->json('data.presence_check.challenge_code');
 
-        // Wrong code rejected, empty rejected, valid confirmed
+        // Wrong code rejected, empty rejected, valid cryptographic assertion confirmed
         Sanctum::actingAs($remoteEmp);
-        $this->postJson("/api/attendance/presence-checks/{$checkId}/respond", [])
+        $this->withHeader('X-Device-Fingerprint', 'e2e-remote-fp-001')
+            ->postJson("/api/attendance/presence-checks/{$checkId}/respond", [])
             ->assertStatus(422)->assertJsonValidationErrors(['challenge_code']);
-        $this->postJson("/api/attendance/presence-checks/{$checkId}/respond", ['challenge_code' => 'WRONG1', 'webauthn_verified' => true])
+        $wrongPresenceAssertion = $this->issueSignedAssertionViaApi('e2e-remote-fp-001', 'cred-remote-e2e-01', $remoteEc['key'], 2);
+        $this->withHeader('X-Device-Fingerprint', 'e2e-remote-fp-001')
+            ->postJson("/api/attendance/presence-checks/{$checkId}/respond", array_merge([
+                'challenge_code' => 'WRONG1',
+            ], $wrongPresenceAssertion))
             ->assertStatus(422)->assertJsonValidationErrors(['challenge_code']);
-        $this->postJson("/api/attendance/presence-checks/{$checkId}/respond", [
-            'challenge_code' => $challengeCode,
-            'webauthn_verified' => true,
-        ])->assertOk()->assertJsonPath('data.presence_check.status', PresenceCheckStatus::CONFIRMED->value);
+        $validPresenceAssertion = $this->issueSignedAssertionViaApi('e2e-remote-fp-001', 'cred-remote-e2e-01', $remoteEc['key'], 3);
+        $this->withHeader('X-Device-Fingerprint', 'e2e-remote-fp-001')
+            ->postJson("/api/attendance/presence-checks/{$checkId}/respond", array_merge([
+                'challenge_code' => $challengeCode,
+            ], $validPresenceAssertion))
+            ->assertOk()->assertJsonPath('data.presence_check.status', PresenceCheckStatus::CONFIRMED->value);
 
         // Manager resolves peer flags -> score restored to 100
         Sanctum::actingAs($manager);
@@ -327,7 +347,12 @@ class AttendanceFullIntegrationTest extends TestCase
         ], Carbon::parse('2026-11-02 13:05:00'));
         $this->assertSame(AttendanceStatus::HALF_DAY_LEAVE, $halfRes['record']->status);
         $this->assertSame(0, $halfRes['record']->late_minutes);
-        $clockService->checkOut($onsiteEmp, ['ip' => '192.168.50.15'], Carbon::parse('2026-11-02 17:05:00'));
+        $clockService->checkOut($onsiteEmp, [
+            'ip' => '192.168.50.15',
+            'lat' => 30.0445,
+            'lng' => 31.2358,
+            'gps_accuracy_meters' => 15,
+        ], Carbon::parse('2026-11-02 17:05:00'));
 
         // Public holiday on 2026-11-03 -> check-in at 11:00 has 0 lateness
         LeaveHoliday::create([
@@ -344,7 +369,12 @@ class AttendanceFullIntegrationTest extends TestCase
             'gps_accuracy_meters' => 15,
         ], Carbon::parse('2026-11-03 11:00:00'));
         $this->assertSame(0, $holRes['record']->late_minutes);
-        $clockService->checkOut($onsiteEmp, ['ip' => '192.168.50.15'], Carbon::parse('2026-11-03 15:00:00'));
+        $clockService->checkOut($onsiteEmp, [
+            'ip' => '192.168.50.15',
+            'lat' => 30.0445,
+            'lng' => 31.2358,
+            'gps_accuracy_meters' => 15,
+        ], Carbon::parse('2026-11-03 15:00:00'));
 
         // Regular late workday on 2026-11-04 (09:25 -> 17:00 = 25m late, 455m worked)
         $clockService->checkIn($onsiteEmp, [
@@ -354,7 +384,12 @@ class AttendanceFullIntegrationTest extends TestCase
             'lng' => 31.2358,
             'gps_accuracy_meters' => 15,
         ], Carbon::parse('2026-11-04 09:25:00'));
-        $clockService->checkOut($onsiteEmp, ['ip' => '192.168.50.15'], Carbon::parse('2026-11-04 17:00:00'));
+        $clockService->checkOut($onsiteEmp, [
+            'ip' => '192.168.50.15',
+            'lat' => 30.0445,
+            'lng' => 31.2358,
+            'gps_accuracy_meters' => 15,
+        ], Carbon::parse('2026-11-04 17:00:00'));
 
         // Forgotten checkout on 2026-11-05 -> sweep converts to INCOMPLETE -> manager resolves
         $incRes = $clockService->checkIn($onsiteEmp, [
@@ -398,5 +433,59 @@ class AttendanceFullIntegrationTest extends TestCase
         $this->assertEquals(1.0, $onsitePayroll['attendance_summary']['unpaid_leave_days']);
         $this->assertEquals(0.5, $onsitePayroll['attendance_summary']['paid_leave_days']);
         $this->assertSame(100, $onsitePayroll['attendance_summary']['avg_verification_score']);
+    }
+
+    private function createEcDeviceAndBind(User $user, string $fingerprint, string $credId, string $label): array
+    {
+        $cnf = getenv('OPENSSL_CONF') ?: 'C:/xampp/php/extras/ssl/openssl.cnf';
+        $config = ['curve_name' => 'prime256v1', 'private_key_type' => OPENSSL_KEYTYPE_EC];
+        if (file_exists($cnf)) {
+            $config['config'] = $cnf;
+        }
+        $key = openssl_pkey_new($config);
+        $pem = openssl_pkey_get_details($key)['key'];
+
+        $device = AttendanceDevice::updateOrCreate([
+            'user_id' => $user->id,
+            'device_fingerprint' => $fingerprint,
+        ], [
+            'device_label' => $label,
+            'status' => DeviceStatus::APPROVED,
+            'approved_at' => now(),
+            'webauthn_credential_id' => $credId,
+            'webauthn_public_key' => $pem,
+            'webauthn_public_key_alg' => -7,
+            'webauthn_sign_count' => 0,
+        ]);
+
+        return ['device' => $device, 'key' => $key, 'pem' => $pem];
+    }
+
+    private function issueSignedAssertionViaApi(string $fingerprint, string $credId, mixed $privateKey, int $signCount): array
+    {
+        $res = $this->postJson('/api/attendance/webauthn/challenge', [
+            'purpose' => 'assertion',
+            'device_fingerprint' => $fingerprint,
+        ])->assertOk();
+
+        $challengeId = $res->json('data.challenge_id');
+        $challenge = $res->json('data.challenge');
+        $clientDataRaw = json_encode([
+            'type' => 'webauthn.get',
+            'challenge' => $challenge,
+            'origin' => 'http://localhost',
+        ]);
+        $authDataRaw = hash('sha256', 'localhost', true) . "\x01" . pack('N', $signCount);
+        $signedBytes = $authDataRaw . hash('sha256', $clientDataRaw, true);
+        openssl_sign($signedBytes, $signatureRaw, $privateKey, OPENSSL_ALGO_SHA256);
+
+        return [
+            'webauthn_verified' => true,
+            'webauthn_challenge_id' => $challengeId,
+            'webauthn_credential_id' => $credId,
+            'webauthn_client_data_json' => WebAuthnVerificationService::base64UrlEncode($clientDataRaw),
+            'webauthn_authenticator_data' => WebAuthnVerificationService::base64UrlEncode($authDataRaw),
+            'webauthn_signature' => WebAuthnVerificationService::base64UrlEncode($signatureRaw),
+        ];
     }
 }

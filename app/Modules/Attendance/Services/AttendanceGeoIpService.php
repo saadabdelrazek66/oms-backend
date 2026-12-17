@@ -4,6 +4,7 @@ namespace App\Modules\Attendance\Services;
 
 use App\Enums\WorkType;
 use App\Modules\Attendance\Enums\OnsiteVerificationMode;
+use App\Modules\Attendance\Models\AttendanceLocation;
 use App\Modules\Attendance\Models\AttendancePolicy;
 use App\Modules\Attendance\Models\AttendanceRecord;
 use Carbon\CarbonInterface;
@@ -109,7 +110,8 @@ class AttendanceGeoIpService
     }
 
     /**
-     * Evaluate whether an onsite check-in satisfies the company's network IP and/or GPS geofence policy.
+     * Evaluate whether an onsite check-in/mid-shift action satisfies the primary office
+     * or any active geofenced branch location.
      *
      * @return array{
      *   passed: bool,
@@ -121,7 +123,9 @@ class AttendanceGeoIpService
      *   distance_meters: ?int,
      *   gps_accuracy_suspicious: bool,
      *   verification_method: string,
-     *   failure_reason: ?string
+     *   failure_reason: ?string,
+     *   location_id: ?int,
+     *   location_name: ?string
      * }
      */
     public function verifyOnsite(
@@ -129,80 +133,90 @@ class AttendanceGeoIpService
         ?string $clientIp,
         ?float $lat = null,
         ?float $lng = null,
-        ?int $accuracyMeters = null
+        ?int $accuracyMeters = null,
+        ?Collection $branches = null
     ): array {
         $mode = $policy->onsite_verification_mode instanceof OnsiteVerificationMode
             ? $policy->onsite_verification_mode
             : OnsiteVerificationMode::from((string) $policy->onsite_verification_mode);
 
-        $allowedIps = (array) ($policy->allowed_office_ips ?? []);
-        $ipConfigured = !empty($allowedIps);
-        $ipMatched = $ipConfigured && $this->ipMatchesList($clientIp, $allowedIps);
-
-        $gpsConfigured = $policy->office_latitude !== null && $policy->office_longitude !== null;
-        $hasClientCoords = $lat !== null && $lng !== null;
-
-        $distanceMeters = ($gpsConfigured && $hasClientCoords)
-            ? $this->calculateDistanceMeters(
-                (float) $policy->office_latitude,
-                (float) $policy->office_longitude,
+        $candidates = $this->buildCandidateLocations($policy, $branches);
+        $evaluations = array_map(
+            fn (array $candidate) => $this->evaluateCandidateLocation(
+                $mode,
+                $clientIp,
                 $lat,
-                $lng
-            )
-            : null;
+                $lng,
+                $accuracyMeters,
+                (int) $policy->max_gps_accuracy_meters,
+                $candidate
+            ),
+            $candidates
+        );
 
-        $gpsAccuracySuspicious = $hasClientCoords
-            && $accuracyMeters !== null
-            && $accuracyMeters > (int) $policy->max_gps_accuracy_meters;
+        $anyIpConfigured = collect($evaluations)->contains(fn ($e) => $e['ip_configured']);
+        $anyGpsConfigured = collect($evaluations)->contains(fn ($e) => $e['gps_configured']);
 
-        $gpsMatched = $gpsConfigured
-            && $hasClientCoords
-            && !$gpsAccuracySuspicious
-            && $distanceMeters !== null
-            && $distanceMeters <= (int) $policy->office_radius_meters;
+        $passing = collect($evaluations)
+            ->filter(fn ($e) => $e['passed'])
+            ->sortBy(fn ($e) => [
+                $e['verification_method'] === 'office_ip+gps' ? 0 : 1,
+                $e['distance_meters'] ?? PHP_INT_MAX,
+            ])
+            ->first();
 
-        $passed = match ($mode) {
-            OnsiteVerificationMode::BOTH => $ipMatched && $gpsMatched,
-            OnsiteVerificationMode::EITHER => $ipMatched || $gpsMatched,
-            OnsiteVerificationMode::IP_ONLY => $ipMatched,
-            OnsiteVerificationMode::GPS_ONLY => $gpsMatched,
-        };
+        if ($passing) {
+            return [
+                'passed' => true,
+                'mode' => $mode->value,
+                'ip_matched' => $passing['ip_matched'],
+                'gps_matched' => $passing['gps_matched'],
+                'gps_configured' => $anyGpsConfigured,
+                'ip_configured' => $anyIpConfigured,
+                'distance_meters' => $passing['distance_meters'],
+                'gps_accuracy_suspicious' => $passing['gps_accuracy_suspicious'],
+                'verification_method' => $passing['verification_method'],
+                'failure_reason' => null,
+                'location_id' => $passing['location_id'],
+                'location_name' => $passing['location_name'],
+            ];
+        }
 
-        $method = match (true) {
-            $ipMatched && $gpsMatched => 'office_ip+gps',
-            $ipMatched => 'office_ip',
-            $gpsMatched => 'office_gps',
-            default => 'failed',
-        };
+        $closest = collect($evaluations)
+            ->sortBy(fn ($e) => $e['distance_meters'] ?? PHP_INT_MAX)
+            ->first();
 
-        $failureReason = $passed ? null : $this->buildOnsiteFailureReason(
+        $failureReason = $this->buildOnsiteFailureReason(
             $mode,
-            $ipConfigured,
-            $ipMatched,
-            $gpsConfigured,
-            $gpsMatched,
-            $hasClientCoords,
-            $gpsAccuracySuspicious,
-            $distanceMeters,
-            (int) $policy->office_radius_meters
+            $anyIpConfigured,
+            $closest['ip_matched'] ?? false,
+            $anyGpsConfigured,
+            $closest['gps_matched'] ?? false,
+            $lat !== null && $lng !== null,
+            $closest['gps_accuracy_suspicious'] ?? false,
+            $closest['distance_meters'] ?? null,
+            (int) ($closest['radius_meters'] ?? $policy->office_radius_meters)
         );
 
         return [
-            'passed' => $passed,
+            'passed' => false,
             'mode' => $mode->value,
-            'ip_matched' => $ipMatched,
-            'gps_matched' => $gpsMatched,
-            'gps_configured' => $gpsConfigured,
-            'ip_configured' => $ipConfigured,
-            'distance_meters' => $distanceMeters,
-            'gps_accuracy_suspicious' => $gpsAccuracySuspicious,
-            'verification_method' => $method,
+            'ip_matched' => $closest['ip_matched'] ?? false,
+            'gps_matched' => $closest['gps_matched'] ?? false,
+            'gps_configured' => $anyGpsConfigured,
+            'ip_configured' => $anyIpConfigured,
+            'distance_meters' => $closest['distance_meters'] ?? null,
+            'gps_accuracy_suspicious' => $closest['gps_accuracy_suspicious'] ?? false,
+            'verification_method' => 'failed',
             'failure_reason' => $failureReason,
+            'location_id' => null,
+            'location_name' => null,
         ];
     }
 
     /**
-     * Detect impossible physical displacement between a recent coordinate and the current one.
+     * Detect impossible physical displacement between a recent coordinate (check-out preferred over check-in)
+     * and the current coordinate.
      *
      * @return ?array{distance_meters: int, elapsed_minutes: float, implied_speed_kmh: float}
      */
@@ -216,23 +230,50 @@ class AttendanceGeoIpService
             return null;
         }
 
-        if ($previousRecord->check_in_lat === null || $previousRecord->check_in_lng === null || !$previousRecord->check_in_at) {
+        $hasCheckoutCoords = $previousRecord->check_out_lat !== null
+            && $previousRecord->check_out_lng !== null
+            && $previousRecord->check_out_at;
+
+        $prevLat = $hasCheckoutCoords ? (float) $previousRecord->check_out_lat : $previousRecord->check_in_lat;
+        $prevLng = $hasCheckoutCoords ? (float) $previousRecord->check_out_lng : $previousRecord->check_in_lng;
+        $prevAt = $hasCheckoutCoords ? $previousRecord->check_out_at : $previousRecord->check_in_at;
+
+        if ($prevLat === null || $prevLng === null || !$prevAt) {
             return null;
         }
 
-        $distanceMeters = $this->calculateDistanceMeters(
-            (float) $previousRecord->check_in_lat,
-            (float) $previousRecord->check_in_lng,
+        return $this->detectImpossibleGpsJumpFromPoint(
+            (float) $prevLat,
+            (float) $prevLng,
+            $prevAt,
             $lat,
-            $lng
+            $lng,
+            $now
         );
+    }
 
+    /**
+     * @return ?array{distance_meters: int, elapsed_minutes: float, implied_speed_kmh: float}
+     */
+    public function detectImpossibleGpsJumpFromPoint(
+        ?float $prevLat,
+        ?float $prevLng,
+        ?CarbonInterface $prevAt,
+        ?float $lat,
+        ?float $lng,
+        CarbonInterface $now
+    ): ?array {
+        if ($prevLat === null || $prevLng === null || !$prevAt || $lat === null || $lng === null) {
+            return null;
+        }
+
+        $distanceMeters = $this->calculateDistanceMeters($prevLat, $prevLng, $lat, $lng);
         if ($distanceMeters < self::MIN_JUMP_DISTANCE_METERS) {
             return null;
         }
 
-        $elapsedSeconds = abs($now->diffInSeconds($previousRecord->check_in_at, false));
-        $elapsedHours = max($elapsedSeconds / 3600.0, 1 / 60.0); // Avoid division by zero inside 1 minute
+        $elapsedSeconds = abs($now->diffInSeconds($prevAt, false));
+        $elapsedHours = max($elapsedSeconds / 3600.0, 1 / 60.0);
         $impliedSpeedKmh = ($distanceMeters / 1000.0) / $elapsedHours;
 
         if ($impliedSpeedKmh <= self::MAX_REALISTIC_SPEED_KMH) {
@@ -259,9 +300,15 @@ class AttendanceGeoIpService
             return collect();
         }
 
-        // Do not treat an authorized company IP as suspicious coworker collusion
+        // Do not treat an authorized primary or branch IP as suspicious coworker collusion
         if ($this->ipMatchesList($clientIp, (array) ($policy->allowed_office_ips ?? []))) {
             return collect();
+        }
+
+        foreach (AttendanceLocation::activeList() as $branch) {
+            if ($this->ipMatchesList($clientIp, (array) ($branch->allowed_ips ?? []))) {
+                return collect();
+            }
         }
 
         return AttendanceRecord::query()
@@ -271,6 +318,110 @@ class AttendanceGeoIpService
             ->where('check_in_ip', $clientIp)
             ->with('user:id,name')
             ->get();
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    private function buildCandidateLocations(AttendancePolicy $policy, ?Collection $branches = null): array
+    {
+        $candidates = [];
+
+        $primaryIps = (array) ($policy->allowed_office_ips ?? []);
+        $primaryHasGeo = $policy->office_latitude !== null && $policy->office_longitude !== null;
+        $branchRows = $branches ?? AttendanceLocation::activeList();
+
+        if (!empty($primaryIps) || $primaryHasGeo || $branchRows->isEmpty()) {
+            $candidates[] = [
+                'location_id' => null,
+                'location_name' => $policy->office_name ?: 'المقر الرئيسي',
+                'allowed_ips' => $primaryIps,
+                'lat' => $policy->office_latitude,
+                'lng' => $policy->office_longitude,
+                'radius_meters' => (int) $policy->office_radius_meters,
+            ];
+        }
+
+        foreach ($branchRows as $branch) {
+            $candidates[] = [
+                'location_id' => (int) $branch->id,
+                'location_name' => (string) $branch->name,
+                'allowed_ips' => (array) ($branch->allowed_ips ?? []),
+                'lat' => $branch->latitude,
+                'lng' => $branch->longitude,
+                'radius_meters' => (int) ($branch->radius_meters ?: $policy->office_radius_meters),
+            ];
+        }
+
+        return $candidates;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function evaluateCandidateLocation(
+        OnsiteVerificationMode $mode,
+        ?string $clientIp,
+        ?float $lat,
+        ?float $lng,
+        ?int $accuracyMeters,
+        int $maxAccuracyMeters,
+        array $candidate
+    ): array {
+        $allowedIps = (array) ($candidate['allowed_ips'] ?? []);
+        $ipConfigured = !empty($allowedIps);
+        $ipMatched = $ipConfigured && $this->ipMatchesList($clientIp, $allowedIps);
+
+        $gpsConfigured = $candidate['lat'] !== null && $candidate['lng'] !== null;
+        $hasClientCoords = $lat !== null && $lng !== null;
+        $radiusMeters = (int) ($candidate['radius_meters'] ?? 150);
+
+        $distanceMeters = ($gpsConfigured && $hasClientCoords)
+            ? $this->calculateDistanceMeters(
+                (float) $candidate['lat'],
+                (float) $candidate['lng'],
+                $lat,
+                $lng
+            )
+            : null;
+
+        $gpsAccuracySuspicious = $hasClientCoords
+            && $accuracyMeters !== null
+            && $accuracyMeters > $maxAccuracyMeters;
+
+        $gpsMatched = $gpsConfigured
+            && $hasClientCoords
+            && !$gpsAccuracySuspicious
+            && $distanceMeters !== null
+            && $distanceMeters <= $radiusMeters;
+
+        $passed = match ($mode) {
+            OnsiteVerificationMode::BOTH => $ipMatched && $gpsMatched,
+            OnsiteVerificationMode::EITHER => $ipMatched || $gpsMatched,
+            OnsiteVerificationMode::IP_ONLY => $ipMatched,
+            OnsiteVerificationMode::GPS_ONLY => $gpsMatched,
+        };
+
+        $method = match (true) {
+            $ipMatched && $gpsMatched => 'office_ip+gps',
+            $ipMatched => 'office_ip',
+            $gpsMatched => 'office_gps',
+            default => 'failed',
+        };
+
+        return [
+            'location_id' => $candidate['location_id'],
+            'location_name' => $candidate['location_name'],
+            'radius_meters' => $radiusMeters,
+            'passed' => $passed,
+            'ip_matched' => $ipMatched,
+            'gps_matched' => $gpsMatched,
+            'ip_configured' => $ipConfigured,
+            'gps_configured' => $gpsConfigured,
+            'distance_meters' => $distanceMeters,
+            'gps_accuracy_suspicious' => $gpsAccuracySuspicious,
+            'verification_method' => $method,
+        ];
     }
 
     private function ipInCidr(string $ip, string $cidr): bool
