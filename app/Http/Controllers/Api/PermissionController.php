@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Permission;
 use App\Models\User;
 use App\Services\PermissionPresetService;
+use Database\Seeders\PermissionSeeder;
 use Illuminate\Http\Request;
 
 class PermissionController extends Controller
@@ -15,6 +16,8 @@ class PermissionController extends Controller
      */
     public function index()
     {
+        $this->ensureKnownPermissionsSeeded();
+
         $permissions = Permission::orderBy('sort_order')->get();
 
         // تجميع الصلاحيات حسب الموديول
@@ -34,6 +37,12 @@ class PermissionController extends Controller
             'logs' => 'سجل النظام والنشاطات',
             'trash' => 'سلة المهملات والمحفوظات',
             'archive' => 'الأرشيف المركزي (Archive Drive)',
+            'finance' => 'الإدارة المالية والخزائن',
+            'subscriptions' => 'اشتراكات الشركة والأدوات',
+            'pricing' => 'التسعير وعروض الأسعار',
+            'leaves' => 'الإجازات والعطلات',
+            'attendance' => 'الحضور والانصراف',
+            'performance' => 'النقاط والتقييم التلقائي',
         ];
 
         $result = [];
@@ -56,9 +65,18 @@ class PermissionController extends Controller
      */
     public function getUserPermissions(User $user)
     {
+        $this->ensureKnownPermissionsSeeded();
+
         $isCustom = (bool) $user->has_custom_permissions;
         $assignedCodes = $user->permissions()->pluck('code')->toArray();
-        $activeCodes = $isCustom ? $assignedCodes : PermissionPresetService::getDefaultPermissionsForUser($user);
+
+        if ($isCustom) {
+            $activeCodes = $assignedCodes;
+        } else {
+            $presetCodes = PermissionPresetService::getDefaultPermissionsForUser($user);
+            $existingCodes = Permission::whereIn('code', $presetCodes)->pluck('code')->all();
+            $activeCodes = array_values(array_intersect($presetCodes, $existingCodes));
+        }
 
         return response()->json([
             'user' => [
@@ -78,6 +96,12 @@ class PermissionController extends Controller
      */
     public function updateUserPermissions(Request $request, User $user)
     {
+        $incomingCodes = is_array($request->input('permission_codes'))
+            ? $request->input('permission_codes')
+            : [];
+
+        $this->ensureKnownPermissionsSeeded($incomingCodes);
+
         $request->validate([
             'permission_codes' => 'present|array',
             'permission_codes.*' => 'string|exists:permissions,code',
@@ -114,6 +138,8 @@ class PermissionController extends Controller
         }
 
         $codes = $presets[$request->preset_key]['permissions'];
+        $this->ensureKnownPermissionsSeeded($codes);
+
         $permissionIds = Permission::whereIn('code', $codes)->pluck('id')->toArray();
         $user->permissions()->sync($permissionIds);
         $user->has_custom_permissions = true;
@@ -128,5 +154,42 @@ class PermissionController extends Controller
             'message' => 'تم تطبيق القالب بنجاح.',
             'permission_codes' => $codes,
         ]);
+    }
+
+    /**
+     * Self-heal missing system/module permission rows if deployment migrated without re-seeding.
+     *
+     * @param  array<int, mixed>  $candidateCodes
+     */
+    private function ensureKnownPermissionsSeeded(array $candidateCodes = []): void
+    {
+        $allPresetCodes = collect(PermissionPresetService::getPresets())
+            ->pluck('permissions')
+            ->flatten()
+            ->unique()
+            ->values();
+
+        if ($candidateCodes !== []) {
+            $relevantKnown = collect($candidateCodes)
+                ->filter(static fn ($c) => is_string($c) && $allPresetCodes->contains($c))
+                ->unique()
+                ->values();
+
+            if ($relevantKnown->isEmpty()) {
+                return;
+            }
+
+            $existingCount = Permission::whereIn('code', $relevantKnown->all())->count();
+            if ($existingCount < $relevantKnown->count()) {
+                app(PermissionSeeder::class)->run();
+            }
+
+            return;
+        }
+
+        $existingPresetCount = Permission::whereIn('code', $allPresetCodes->all())->count();
+        if ($existingPresetCount < $allPresetCodes->count()) {
+            app(PermissionSeeder::class)->run();
+        }
     }
 }
